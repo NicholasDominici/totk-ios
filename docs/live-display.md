@@ -33,6 +33,18 @@ visible geometry, an unqualified absolute matrix, wrong resource identity or
 unsupported full-map mode rejects the whole completed source and requests the
 prepared 4:3 fallback; these cases do not get a speculative transform.
 
+A rejected adapted source is never presented. What the next interval requests
+has hysteresis (`games/totk/runtime/totk_live_hold.h`), so a pane that comes and
+goes cannot alternate the picture between the adapted shape and 4:3 on every
+frame. Once the fallback is requested it is held until 30 consecutive completed
+intervals are free of rejections; each quick re-rejection after returning to the
+adapted shape doubles that hold, up to 960 intervals, and a long clean run forgets
+it. Inside an established adapted run, at most two consecutive rejected intervals
+every 300 are dropped (the previous frame stays on screen) before the fallback is
+requested. An unsupported scene shape still uses the fallback at once. Each
+hold/leave decision is logged as `[totk-live] hold|leave prepared fallback`, with
+the last rejected owner and reason, bounded to the first 64 and then powers of two.
+
 The producer binds one completed camera/HUD generation to each native source.
 The renderer carries that immutable identity through processing and presentation.
 `mtl_present_geometry_changed()` advances an atomic epoch; the worker resets
@@ -54,6 +66,6 @@ unverified. Device installation and testing are separate release steps.
 
 Run the game-free geometry and profile regressions with `python3 -m unittest
 discover -s tests -p 'test_ios_display_profiles.py' -v` and the corresponding
-`test_live_display_geometry.py`. The private exact-code test is
+`test_live_display_geometry.py` and `test_live_fallback_hold.py`. The private exact-code test is
 `tests/test_live_layout_matrix.py --private-tree /path/to/verified/totk --paired`;
 it disposes compiler products and never runs the game or touches saves/devices.

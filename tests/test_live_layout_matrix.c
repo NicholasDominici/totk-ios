@@ -18,6 +18,7 @@
 #include <dlfcn.h>
 #include <execinfo.h>
 #include "totk_live_display.h"
+#include "totk_live_hold.h"
 #ifdef FIXTURE_PAIRED
 #include "aspect_patch.h"
 #include "totk_live_layouts.h"
@@ -29,6 +30,14 @@ typedef struct { unsigned char bytes[0x400]; } Pane;
 typedef float Matrix[12];
 typedef void (*Calculate)(void *,void *,void *,uint32_t);
 typedef void (*Local)(void *,void *);
+/* After a rejection the next request is the prepared fallback, held until the
+   rejection has been clear for the (backed-off) hold. Every held interval is a
+   valid fallback; the adapted pair returns within the capped hold. */
+#define SETTLE_NATIVE(calculate_once,frame) do { unsigned settle_n=0; for(;;) { \
+        calculate_once; TotkLiveSource settle_s=runtime_live_display_finish_interval(frame); \
+        if(settle_s.paired)break; \
+        assert(settle_s.valid && settle_s.fallback && !settle_s.hud_misses); \
+        assert(++settle_n<=totk_live_hold_length(TOTK_LIVE_HOLD_MAX_LEVEL)+TOTK_LIVE_GRACE_INTERVALS+2); } } while(0)
 static const Matrix identity={1,0,0,0,0,1,0,0,0,0,1,0};
 static unsigned checks;
 static uintptr_t fixture_image_base;
@@ -473,7 +482,9 @@ int main(int argc,char **argv) {
     put_float(&owner_root,0x4c,.75f);put_float(&owner_root,0x34,135);
     Pane *player_children=fixture_tree(&owner_root,image,player_layout);
     put_pointer(draw_info,0xc0,owner);
-    (void)runtime_live_display_finish_interval(90); /* discard earlier deliberately unowned synthetic matrix cases */
+    /* Discard earlier deliberately unowned synthetic matrix cases and let their
+       prepared-fallback hold expire (no panes are calculated meanwhile). */
+    for(unsigned i=0;i<=TOTK_LIVE_HOLD_BASE;i++)(void)runtime_live_display_finish_interval(90);
     const double dimensions[][2]={{951,669},{678,466},{951,669},{500,1000},{1600,900}};
     double insets[4]={0};uint64_t generation=0;
     for(unsigned d=0;d<5;d++) {
@@ -497,7 +508,7 @@ int main(int argc,char **argv) {
         assert(source.paired && source.hud_adjustments==20 && source.hud_misses==0 && source.generation>generation);
         assert(fabs(source.aspect-aspect)<1e-6);generation=source.generation;
     }
-    assert(geometry_notifications==6);
+    assert(geometry_notifications==7); /* hold enter + exit for the discarded cases, then five scenes */
     /* Receiving eui Alignment mutates child Y before its base Calculate call.
        The live child transaction must consume and preserve that updated pose. */
     unsigned char scroll_storage[sizeof(Pane)]={0};Pane *scroller=(Pane *)(void *)scroll_storage;
@@ -534,14 +545,12 @@ int main(int argc,char **argv) {
     calculate(&owner_root,draw_info,context,1);
     TotkLiveSource fallback=runtime_live_display_finish_interval(301);
     assert(fallback.valid && fallback.fallback && !fallback.paired);
-    calculate(&owner_root,draw_info,context,1);
-    assert(runtime_live_display_finish_interval(302).paired);
+    SETTLE_NATIVE(calculate(&owner_root,draw_info,context,1);,302);
     strcpy((char *)owner_root.bytes+0xb0,"MissingRequiredRoot");
     calculate(&owner_root,draw_info,context,1);rejected=runtime_live_display_finish_interval(303);
     assert(!rejected.valid && rejected.hud_misses);
     strcpy((char *)owner_root.bytes+0xb0,"RootPane");
-    calculate(&owner_root,draw_info,context,1);(void)runtime_live_display_finish_interval(304);
-    calculate(&owner_root,draw_info,context,1);assert(runtime_live_display_finish_interval(305).paired);
+    SETTLE_NATIVE(calculate(&owner_root,draw_info,context,1);,305);
     /* Receiving Alignment/Scissor inherit pan1 RTTI, so source-kind admission
        must distinguish their independently verified eui Calculate classes. */
     Pane *guide_align=&player_children[fixture_child(player_layout,"A_GuideAlign_00")];
@@ -549,8 +558,7 @@ int main(int argc,char **argv) {
     calculate(&owner_root,draw_info,context,1);rejected=runtime_live_display_finish_interval(3051);
     assert(!rejected.valid && rejected.hud_misses);
     put_pointer(guide_align,0,image+0x44fbc98);
-    calculate(&owner_root,draw_info,context,1);(void)runtime_live_display_finish_interval(3052);
-    calculate(&owner_root,draw_info,context,1);assert(runtime_live_display_finish_interval(3053).paired);paired_cases++;
+    SETTLE_NATIVE(calculate(&owner_root,draw_info,context,1);,3053);paired_cases++;
     size_t map_size;unsigned char *map_resource=read_file(argv[9],&map_size);assert(map_size>128);
     unsigned part_index=0;
     for(unsigned i=1;i<player_spec->pane_count;i++)if(!strcmp(totk_live_panes[player_spec->first_pane+i].name,"Pa_HeartGauge_00"))part_index=i;
@@ -569,8 +577,7 @@ int main(int argc,char **argv) {
     assert(!rejected.valid && rejected.hud_misses); /* wrong explicit Parts resource */
     delete_entry(owner_address);owner_address=saved_owner;adapter_root=&owner_root;part->bytes[0x58]=0x10;
     for(unsigned i=0;i<part_ancestor_count;i++)part_ancestors[i]->bytes[0x58]=0x10;
-    calculate(&owner_root,draw_info,context,1);(void)runtime_live_display_finish_interval(307);
-    calculate(&owner_root,draw_info,context,1);assert(runtime_live_display_finish_interval(308).paired);
+    SETTLE_NATIVE(calculate(&owner_root,draw_info,context,1);,308);
     player_resource[player_size-1]^=1;
     assert(build_entry(owner_address,0x1111222233334444,0x5555666677778888,
         (uintptr_t)player_resource,0x9999aaaabbbbcccc,0xddddeeeeffff0001,0x2222333344445555,0x6666777788889991)==1);
@@ -579,8 +586,7 @@ int main(int argc,char **argv) {
     player_resource[player_size-1]^=1;
     assert(build_entry(owner_address,0x1111222233334444,0x5555666677778888,
         (uintptr_t)player_resource,0x9999aaaabbbbcccc,0xddddeeeeffff0001,0x2222333344445555,0x6666777788889991)==1);
-    calculate(&owner_root,draw_info,context,1);(void)runtime_live_display_finish_interval(310);
-    calculate(&owner_root,draw_info,context,1);assert(runtime_live_display_finish_interval(311).paired);
+    SETTLE_NATIVE(calculate(&owner_root,draw_info,context,1);,311);
     double safe[4]={20,30,34,10};assert(runtime_live_display_request_scene(951,669,3,safe,3));
     (void)runtime_live_display_finish_interval(312);
     calculate(&owner_root,draw_info,context,1);
@@ -645,14 +651,13 @@ int main(int argc,char **argv) {
     put_float(map_nodes[0],0x50,map_modes[22]);
     calculate(&owner_root,draw_info,context,1);TotkLiveSource map_fallback=runtime_live_display_finish_interval(328);
     assert(map_fallback.valid && map_fallback.fallback && !map_fallback.paired);
-    calculate(&owner_root,draw_info,context,1);assert(runtime_live_display_finish_interval(329).paired);paired_cases++;
+    SETTLE_NATIVE(calculate(&owner_root,draw_info,context,1);,329);paired_cases++;
     for(unsigned i=0;i<5;i++)for(unsigned f=0;f<4;f++)put_float(map_nodes[i],map_offsets[f],map_modes[i*4+f]);
     calculate(&owner_root,draw_info,context,1);TotkLiveSource fullmap_rejected=runtime_live_display_finish_interval(324);
     assert(!fullmap_rejected.valid && fullmap_rejected.hud_misses && !fullmap_rejected.hud_adjustments);
     assert(fabsf(runtime_aspect_now()-4.0f/3.0f)<1e-6); /* visible actual frame0 uses complete fallback */
     for(unsigned i=0;i<5;i++)for(unsigned f=0;f<4;f++)put_float(map_nodes[i],map_offsets[f],map_modes[20+i*4+f]);
-    calculate(&owner_root,draw_info,context,1);(void)runtime_live_display_finish_interval(325);
-    calculate(&owner_root,draw_info,context,1);assert(runtime_live_display_finish_interval(326).paired);paired_cases++;
+    SETTLE_NATIVE(calculate(&owner_root,draw_info,context,1);,326);paired_cases++;
     free(map_children);free(map_modes);
     /* Positive owned Parts namespace: a primary PlayerStatus3D resource owns
        PaExtraStaminaGauge's aliased root, and both changed descendant Y fields. */
@@ -751,24 +756,20 @@ int main(int argc,char **argv) {
     calculate(&owner_root,draw_info,context,1);
     TotkLiveSource unisolated=runtime_live_display_finish_interval(350);assert(!unisolated.valid && unisolated.hud_misses);
     capture->bytes[0x58]=0x51;memcpy(capture->bytes+0x70,capture_frozen,sizeof capture_frozen);
-    calculate(&owner_root,draw_info,context,1);(void)runtime_live_display_finish_interval(351);
-    calculate(&owner_root,draw_info,context,1);assert(runtime_live_display_finish_interval(352).paired);paired_cases++;
+    SETTLE_NATIVE(calculate(&owner_root,draw_info,context,1);,352);paired_cases++;
     /* A capture-class pointer alone cannot admit a mismatched context. */
     capture_bad_basis=1;calculate(&owner_root,draw_info,context,1);
     TotkLiveSource capture_rejected=runtime_live_display_finish_interval(360);assert(!capture_rejected.valid && capture_rejected.hud_misses);
     capture_bad_basis=0;put_pointer(context,8,draw_info+0x50);
-    calculate(&owner_root,draw_info,context,1);(void)runtime_live_display_finish_interval(361);
-    calculate(&owner_root,draw_info,context,1);assert(runtime_live_display_finish_interval(362).paired);
+    SETTLE_NATIVE(calculate(&owner_root,draw_info,context,1);,362);
     owner_root.bytes[0x58]|=0x40;calculate(&owner_root,draw_info,context,1);
     TotkLiveSource outside_absolute=runtime_live_display_finish_interval(3621);assert(!outside_absolute.valid && outside_absolute.hud_misses);
     owner_root.bytes[0x58]&=~0x40u;
-    calculate(&owner_root,draw_info,context,1);(void)runtime_live_display_finish_interval(3622);
-    calculate(&owner_root,draw_info,context,1);assert(runtime_live_display_finish_interval(3623).paired);paired_cases++;
+    SETTLE_NATIVE(calculate(&owner_root,draw_info,context,1);,3623);paired_cases++;
     /* An unrecognized absolute/global matrix still rejects the whole source. */
     clip.bytes[0x58]|=0x40;calculate(&owner_root,draw_info,context,1);
     capture_rejected=runtime_live_display_finish_interval(363);assert(!capture_rejected.valid && capture_rejected.hud_misses);
-    clip.bytes[0x58]&=~0x40u;calculate(&owner_root,draw_info,context,1);(void)runtime_live_display_finish_interval(364);
-    calculate(&owner_root,draw_info,context,1);assert(runtime_live_display_finish_interval(365).paired);paired_cases+=2;
+    clip.bytes[0x58]&=~0x40u;SETTLE_NATIVE(calculate(&owner_root,draw_info,context,1);,365);paired_cases+=2;
     put_pointer(context,8,identity);context[0x1f]=0;
     /* An unknown owner is harmless only while its known containers draw no
        geometry; activation during Calculate must still poison the source. */
@@ -791,6 +792,7 @@ int main(int argc,char **argv) {
     TotkLiveSource appeared_source=runtime_live_display_finish_interval(319);
     assert(!appeared_source.valid && appeared_source.hud_misses);
     put_pointer(image,0x40e9cc0+0xd0,previous_calculate);paired_cases+=2;
+    SETTLE_NATIVE((void)0,3191); /* the activated unknown owner is no longer calculated */
     /* Ordinary movement hints and autosave are simultaneously visible. Their
        exact resources provide bottom-center and bottom-left outer geometry;
        save capture internals retain their independent native GlobalMtx. */
@@ -837,10 +839,7 @@ int main(int argc,char **argv) {
     overlay_resources[1][overlay_sizes[1]-1]^=1;
     assert(build_entry(owner_address,0x1111222233334444,0x5555666677778888,
         (uintptr_t)overlay_resources[1],0x9999aaaabbbbcccc,0xddddeeeeffff0001,0x2222333344445555,0x6666777788889991)==1);
-    for(unsigned pass=0;pass<2;pass++) {
-        for(unsigned i=0;i<2;i++){put_pointer(draw_info,0xc0,overlay_owners[i]);calculate(&overlay_roots[i],draw_info,context,1);}
-        TotkLiveSource recovered_overlay=runtime_live_display_finish_interval(405+pass);if(pass)assert(recovered_overlay.valid && recovered_overlay.paired && !recovered_overlay.hud_misses);
-    }
+    SETTLE_NATIVE(for(unsigned i=0;i<2;i++){put_pointer(draw_info,0xc0,overlay_owners[i]);calculate(&overlay_roots[i],draw_info,context,1);},406);
     paired_cases++;
     /* UIKit can move a narrow build outside its prepared range. Publish a
        paired baseline fallback with the real scene identity; never retain the

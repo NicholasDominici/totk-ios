@@ -2,6 +2,7 @@
    verified writable vtable slots and delegates the original calculation intact. */
 #include "totk_live_display.h"
 #include "totk_live_reservations.h"
+#include "totk_live_hold.h"
 #include <mach/mach.h>
 #include "mach_vm_compat.h"
 #include <stdint.h>
@@ -41,6 +42,10 @@ static pthread_mutex_t geometry_lock=PTHREAD_MUTEX_INITIALIZER;
 static TotkLiveSource active_source={.aspect=4.0/3.0,.width=4,.height=3,.scale=1,.valid=1};
 static TotkLiveSource requested_source;
 static int requested_fallback;
+static TotkLiveHold fallback_hold=TOTK_LIVE_HOLD_INITIALIZER;
+/* Last rejected owner/reason, copied for bounded transition diagnostics only. */
+static pthread_mutex_t miss_note_lock=PTHREAD_MUTEX_INITIALIZER;
+static char miss_note_owner[96],miss_note_reason[96];
 static _Atomic int paired_enabled;
 static _Atomic uint64_t adjusted_panes,missed_panes;
 extern void runtime_aspect_publish_live(float,float) __attribute__((weak_import));
@@ -81,8 +86,22 @@ TotkLiveSource runtime_live_display_finish_interval(uint64_t frame) {
     completed.paired=completed.requested_generation && !completed.fallback && !completed.hud_misses;
     TotkLiveSource next=requested_source.generation?requested_source:active_source;
     next.requested_generation=requested_source.generation;
-    next.fallback=requested_fallback || completed.hud_misses!=0;
+    /* A rejected interval stays rejected above. The hold decides only the next
+       request, so intermittent panes cannot alternate the shape every frame. */
+    int was_holding=fallback_hold.holding;
+    int hold=totk_live_hold_step(&fallback_hold,completed.hud_misses!=0,!completed.fallback);
+    next.fallback=requested_fallback || hold;
     if(next.fallback)next.aspect=4.0/3.0;
+    if(hold!=was_holding) {
+        uint64_t n=fallback_hold.transitions;
+        if(n<=64 || !(n&(n-1))) {
+            char owner[96],reason[96];
+            pthread_mutex_lock(&miss_note_lock);memcpy(owner,miss_note_owner,sizeof owner);memcpy(reason,miss_note_reason,sizeof reason);pthread_mutex_unlock(&miss_note_lock);
+            fprintf(stderr,"[totk-live] %s prepared fallback at interval %llu: transitions=%llu hold=%u level=%u last-rejected=%s (%s)\n",
+                hold?"hold":"leave",(unsigned long long)frame,(unsigned long long)n,fallback_hold.remaining,fallback_hold.level,
+                owner[0]?owner:"none",reason[0]?reason:"-");
+        }
+    }
     int changed=next.aspect!=active_source.aspect || next.width!=active_source.width || next.height!=active_source.height ||
                 next.scale!=active_source.scale || next.orientation!=active_source.orientation || next.fallback!=active_source.fallback ||
                 next.requested_generation!=active_source.requested_generation ||
@@ -558,6 +577,9 @@ static void live_admission_note(const LiveScope *scope) {
     const char *reason=scope->reason?scope->reason:"in-call pose/basis guard";
     uint64_t hash=live_hash(UINT64_C(14695981039346656037),name,strlen(name));
     hash=live_hash(hash,reason,strlen(reason))|UINT64_C(0x8000000000000000);
+    pthread_mutex_lock(&miss_note_lock);
+    snprintf(miss_note_owner,sizeof miss_note_owner,"%s",name);snprintf(miss_note_reason,sizeof miss_note_reason,"%s",reason);
+    pthread_mutex_unlock(&miss_note_lock);
     if(totk_live_reserve(&reservations,hash,1)) {
         pthread_mutex_lock(&audit_lock);
         fprintf(stderr,"[totk-live] prepared fallback: owner=%s reason=%s\n",name,reason);

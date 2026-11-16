@@ -77,6 +77,20 @@ int main(void){
         near(x.acc[0]*y.acc[1]-x.acc[1]*y.acc[0],z.acc[2]); // right-handed determinant +1
     }
     s=sample(clock_ns);assert(!totk_motion_device_basis(TOTK_LANDSCAPE_UNKNOWN,&s));
+    /* iOS 27 body-frame samples are already in the picture's frame: unchanged in both landscapes;
+       without a body the landscape map holds; unknown orientation still rejects. */
+    for(int orientation=TOTK_LANDSCAPE_LEFT;orientation<=TOTK_LANDSCAPE_RIGHT;orientation++){
+        TOTKMotionSample b={{1,2,3},{4,5,6},clock_ns},m=b,d=b;
+        assert(totk_motion_frame_basis(1,orientation,&b));
+        near(b.acc[0],1);near(b.acc[1],2);near(b.acc[2],3);near(b.rate[0],4);near(b.rate[1],5);near(b.rate[2],6);
+        assert(totk_motion_frame_basis(0,orientation,&m));assert(totk_motion_device_basis(orientation,&d));
+        for(int i=0;i<3;i++){near(m.acc[i],d.acc[i]);near(m.rate[i],d.rate[i]);}
+    }
+    s=sample(clock_ns);assert(!totk_motion_frame_basis(1,TOTK_LANDSCAPE_UNKNOWN,&s));assert(!totk_motion_frame_basis(0,TOTK_LANDSCAPE_UNKNOWN,&s));
+    /* Duo inner display, landscape-left interface: a pitch about the picture's x axis stays on x
+       (the hardware-frame map moved it to -y, swapping up/down and left/right). */
+    {TOTKMotionSample p={{0,0,-1},{1,0,0},clock_ns};assert(totk_motion_frame_basis(1,TOTK_LANDSCAPE_LEFT,&p));
+     near(p.rate[0],1);near(p.rate[1],0);near(p.rate[2],0);near(p.acc[2],-1);}
     runtime_motion_deadzone_default(0);runtime_motion_reset();RuntimeMotionState states[RUNTIME_MOTION_MAX];
     for(int i=0;i<80;i++){clock_ns+=4000000;runtime_motion_feed(s.acc,s.rate,clock_ns);}
     assert(runtime_motion_read(states,RUNTIME_MOTION_MAX)==RUNTIME_MOTION_MAX);

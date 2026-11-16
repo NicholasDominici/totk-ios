@@ -17,6 +17,8 @@ static GCController *motionController;
 static TOTKMotionRouter router;
 static TOTKMotionRecovery recovery;
 static BOOL deviceRunning,controllerRunning,controllerProbing;
+/* iOS 27+: device samples arrive in the motion body's (pad view's) frame, already the picture's on every display. */
+static BOOL bodyFrame;
 static uint64_t controllerLease,deviceLease,startedAt,probeAt,probeDeadline,retryAt,lastReport;
 static uint64_t raw[3],calibrationGeneration,errors,stalls;
 static _Atomic uint64_t acceptedTotal;
@@ -51,7 +53,7 @@ static void report(void){
         @"accepted":@[@(router.accepted[1]),@(router.accepted[2])],
         @"rejected":@[@(router.rejected[1]),@(router.rejected[2])],
         @"lastSampleAgeMs":router.last_ns && now>=router.last_ns?@((now-router.last_ns)/1e6):@(-1),
-        @"interfaceBasis":@(router.orientation),@"calibrationGeneration":@(calibrationGeneration),
+        @"interfaceBasis":@(router.orientation),@"deviceFrame":bodyFrame?@"view":@"interface",@"calibrationGeneration":@(calibrationGeneration),
         @"calibration":@"reference reseed; CoreMotion fused sensor calibration; no learned turn bias",
         @"deviceTimestampBasis":@"CMLogItem mach-absolute seconds",
         @"controllerTimestampBasis":@"GCMotion callback entry; SDK exposes no sensor timestamp",
@@ -120,7 +122,7 @@ static void ingest(TOTKMotionSource source,uint64_t epoch,uint64_t lease,TOTKMot
         return; // A recovery-probe measurement never enters the guest; restart under the new epoch first.
     }
     if(!totk_motion_router_accept(&router,source,epoch,sample,now))return;
-    if(source==TOTK_SENSOR_DEVICE && !totk_motion_device_basis(router.orientation,&sample))return;
+    if(source==TOTK_SENSOR_DEVICE && !totk_motion_frame_basis(bodyFrame,router.orientation,&sample))return;
     runtime_motion_feed(sample.acc,sample.rate,sample.timestamp_ns);atomic_fetch_add(&acceptedTotal,1);
 }
 static void reconcile(void){
@@ -187,6 +189,18 @@ void runtime_device_motion_controller(GCController *controller){
         if(motionController==controller)return;
         invalidate();motionController=controller;retryAt=0;reconcile();report();
     });
+}
+void runtime_device_motion_body(UIView *view){
+    runtime_device_motion_start();
+    if(!view)return;
+    if(@available(iOS 27.0,*)){
+        dispatch_async(motionQueue,^{
+            // Invalidate first so no queued hardware-frame sample is taken as body-frame; reconcile restarts under a new epoch.
+            invalidate();manager.deviceMotionBody=view;bodyFrame=YES;retryAt=0;
+            fprintf(stderr,"[motion] device motion comes in the pad view's frame (deviceMotionBody)\n");
+            reconcile();report();
+        });
+    }
 }
 uint64_t runtime_device_motion_sample_count(void){return atomic_load(&acceptedTotal);}
 #endif

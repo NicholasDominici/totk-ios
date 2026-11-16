@@ -53,6 +53,7 @@ void runtime_shortcut_help_toggle(void) {}
     [self updateDisplayGeometry];
     runtime_ios_attach_layer((CAMetalLayer *)self.gameView.layer, self.gameView);
     TOTKTouchPad *pad=[[TOTKTouchPad alloc] initWithFrame:self.view.bounds];pad.autoresizingMask=UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight;[self.view addSubview:pad];
+    runtime_device_motion_body(pad);   // full screen over the picture: iOS 27+ motion arrives in its frame
     self.touchPad=pad;__weak TOTKGameController *weakSelf=self;
     pad.settingsRequested=^BOOL{return [weakSelf openSettings];};
     self.fpsOverlay=[[DmFPSOverlay alloc] initWithPresentedFrames:^{return fps_overlay_displayed_frames();}

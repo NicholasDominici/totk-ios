@@ -36,6 +36,16 @@ static inline int totk_motion_device_basis(TOTKMotionOrientation orientation,TOT
     sample->rate[0]=sign*sample->rate[1];sample->rate[1]=-sign*gx;
     return 1;
 }
+/* iOS 27+: the full-screen pad view is CMMotionManager.deviceMotionBody, so CoreMotion
+   delivers samples already in the picture's right/top/out frame on whichever display
+   shows it. The landscape map above assumes the hardware frame is the screen's portrait
+   frame, which is false on the iPhone Duo's inner display (a quarter turn: up/down and
+   left/right swapped). Body-frame samples keep their axes; an unknown interface
+   orientation still rejects them, so acquisition gating is unchanged. */
+static inline int totk_motion_frame_basis(int body_frame,TOTKMotionOrientation orientation,TOTKMotionSample *sample) {
+    if(orientation!=TOTK_LANDSCAPE_LEFT && orientation!=TOTK_LANDSCAPE_RIGHT)return 0;
+    return body_frame?1:totk_motion_device_basis(orientation,sample);
+}
 static inline void totk_motion_router_invalidate(TOTKMotionRouter *router) {
     router->epoch++;router->selected=TOTK_SENSOR_NONE;router->last_ns=0;
 }

@@ -152,7 +152,9 @@ void runtime_device_motion_orientation(int interface_orientation);
 uint64_t runtime_device_motion_sample_count(void);
 #ifdef __OBJC__
 @class GCController;
+@class UIView;
 void runtime_device_motion_controller(GCController *controller);
+void runtime_device_motion_body(UIView *view);   /* iOS 27+: device motion in this full-screen view's (the picture's) frame */
 void runtime_feedback_attach(GCController *controller);
 void runtime_feedback_detach(GCController *controller);
 #endif

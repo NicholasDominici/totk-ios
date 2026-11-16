@@ -110,7 +110,9 @@ double runtime_ios_picture_aspect(void){
  return 16.0/9.0;
 }
 void mtl_present_geometry_changed(void);
-int runtime_ios_update_geometry(CAMetalLayer *layer,UIView *host){
+/* insets: the safe area inside the picture area, from the root's split layout (the
+   view's own safe area in the overlay; none in the picture-above-controls split). */
+int runtime_ios_update_geometry_insets(CAMetalLayer *layer,UIView *host,UIEdgeInsets insets){
  if(!layer || !host)return 0;
  CGFloat scale=host.window.screen.nativeScale;
  if(!(scale>0))scale=host.traitCollection.displayScale;
@@ -120,7 +122,7 @@ int runtime_ios_update_geometry(CAMetalLayer *layer,UIView *host){
  static __weak CAMetalLayer *previousLayer;
  static CGSize previousBounds;static CGFloat previousScale;
  static UIEdgeInsets previousInsets;static UIInterfaceOrientation previousOrientation;
- UIEdgeInsets insets=host.safeAreaInsets;UIInterfaceOrientation orientation=host.window.windowScene.interfaceOrientation;
+ UIInterfaceOrientation orientation=host.window.windowScene.interfaceOrientation;
  BOOL sceneChanged=previousLayer!=layer || !CGSizeEqualToSize(previousBounds,host.bounds.size) || previousScale!=scale ||
      !UIEdgeInsetsEqualToEdgeInsets(previousInsets,insets) || previousOrientation!=orientation;
  if(runtime_ios_live_display_profile()) {
@@ -135,6 +137,10 @@ int runtime_ios_update_geometry(CAMetalLayer *layer,UIView *host){
  mtl_present_geometry_changed(); /* atomic request; worker owns interpolation history */
  fprintf(stderr,"[totk-display] drawable %ux%u scale %.3f baseline %.6f live-narrow=%d\n",g.pixel_width,g.pixel_height,scale,runtime_ios_picture_aspect(),runtime_ios_live_display_profile());
  return 1;
+}
+
+int runtime_ios_update_geometry(CAMetalLayer *layer,UIView *host){
+ return host?runtime_ios_update_geometry_insets(layer,host,host.safeAreaInsets):0;
 }
 
 /* Called on the main thread by the app before the game thread starts. */

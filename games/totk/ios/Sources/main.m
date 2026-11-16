@@ -1,4 +1,8 @@
 // Native game entry point and scene lifecycle for iPhone and iPad, including iPadOS 27.
+// Portrait, and an iPhone Duo half folded over a horizontal fold, put the picture in the
+// upper area and every touch control in the lower one (dm_split_layout.h, nxnative e2fadf22
+// via Odyssey 45998cb); the live narrow camera/HUD follows that area's aspect. Landscape
+// keeps the controls over a full-screen picture.
 #import <UIKit/UIKit.h>
 #import <AVFAudio/AVFAudio.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -11,6 +15,7 @@
 #include "runtime.h"
 #include "dm_display_geometry.h"
 #include "totk_scene_geometry.h"
+#include "dm_split_layout.h"
 #include "feedback_preferences_ios.h"
 #include "simple_settings_ios.h"
 #import "touch_pad.h"
@@ -21,7 +26,7 @@
 
 int totk_host_main(int argc, char **argv);
 void runtime_ios_attach_layer(CAMetalLayer *layer, UIView *host);
-int runtime_ios_update_geometry(CAMetalLayer *layer, UIView *host);
+int runtime_ios_update_geometry_insets(CAMetalLayer *layer, UIView *host, UIEdgeInsets insets);
 double runtime_ios_picture_aspect(void);
 int runtime_ios_live_display_profile(void);
 static char *host_argv[3];
@@ -34,17 +39,46 @@ void runtime_shortcut_help_toggle(void) {}
 + (Class)layerClass { return CAMetalLayer.class; }
 @end
 
+// Reads UIKit's division regions (an iPhone Duo's fold, iOS 27.1) in updateConstraints, which
+// registers the view for UIKit's invalidation when the regions change, and lays out again.
+@interface TOTKRootView : UIView @end
+@implementation TOTKRootView
++ (BOOL)requiresConstraintBasedLayout { return YES; }
+- (void)updateConstraints {
+#if __has_include(<UIKit/UIHingeInteraction.h>)
+    if (@available(iOS 27.1, *)) {
+        [self reservedRegionsOfKind:UIViewReservedRegionKind.divisionRegionKind options:UIViewReservedRegionQueryOptionsIncludeInactive];
+        [self setNeedsLayout];
+    }
+#endif
+    [super updateConstraints];
+}
+@end
+
 @interface TOTKGameController : UIViewController
 @property(nonatomic,strong) TOTKMetalView *gameView;
 @property(nonatomic,strong) TOTKTouchPad *touchPad;
 @property(nonatomic,strong) DmFPSOverlay *fpsOverlay;
+@property(nonatomic) BOOL partiallyOpen;        // an iPhone Duo's hinge half open (UIHingeInteraction, iOS 27.1)
+@property(nonatomic) NSInteger hingeStatus;     // UIHingeStatus; 0 (unknown) without a hinge
+@property(nonatomic,copy) NSString *regionLog;  // division regions of the last layout, for the log line
+@property(nonatomic,copy) NSString *layoutLog;
 - (BOOL)openSettings;
 - (void)updateDisplayGeometry;
 @end
 @implementation TOTKGameController
+- (void)loadView { self.view = [TOTKRootView new]; }
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = UIColor.blackColor;
+#if __has_include(<UIKit/UIHingeInteraction.h>)
+    if (@available(iOS 27.1, *)) {
+        __weak TOTKGameController *weakSelf = self;
+        [self.view addInteraction:[[UIHingeInteraction alloc] initWithUpdateHandler:^(UIHingeInteraction *interaction, UIHingeInteractionUpdate *update) {
+            (void)interaction; [weakSelf hingeChanged:update.hinge];
+        }]];
+    }
+#endif
     self.gameView = [[TOTKMetalView alloc] initWithFrame:self.view.bounds];
     // Narrow live scenes own the full view; the renderer fits a source-bound
     // baseline only when a layout/profile is explicitly unqualified.
@@ -60,20 +94,65 @@ void runtime_shortcut_help_toggle(void) {}
         generatedFrames:^{return fps_overlay_generated_frames();} initiallyVisible:fps_overlay_enabled()];
     [self.view addSubview:self.fpsOverlay];
 }
+#if __has_include(<UIKit/UIHingeInteraction.h>)
+- (void)hingeChanged:(UIHinge *)hinge API_AVAILABLE(ios(27.1)) {
+    NSInteger status = hinge ? hinge.status : UIHingeStatusUnknown;
+    if (self.hingeStatus != status) { self.hingeStatus = status; fprintf(stderr,"[totk-layout] Duo hinge status %ld\n",(long)status); }
+    self.partiallyOpen = status == UIHingeStatusPartiallyOpen;
+    [self.view setNeedsUpdateConstraints];
+    [self.view setNeedsLayout];
+}
+#endif
+// UIKit's division region (a Duo's fold with its interactive margins; iOS 27.1) when it crosses the view horizontally, else CGRectNull
+- (CGRect)divisionInBounds:(CGRect)b {
+    CGRect division = CGRectNull;
+    NSMutableArray<NSString *> *log = [NSMutableArray array];
+#if __has_include(<UIKit/UIHingeInteraction.h>)
+    if (@available(iOS 27.1, *)) {
+        for (UIViewReservedRegion *region in [self.view reservedRegionsOfKind:UIViewReservedRegionKind.divisionRegionKind options:UIViewReservedRegionQueryOptionsIncludeInactive]) {
+            CGRect f = region.frame;
+            [log addObject:[NSString stringWithFormat:@"%@ active=%d", NSStringFromCGRect(f), region.isActive]];
+            dm_display_rect d = dm_split_horizontal_division(b.size.width, b.size.height, (dm_display_rect){f.origin.x, f.origin.y, f.size.width, f.size.height});
+            if (CGRectIsNull(division) && d.width > 0) division = CGRectMake(d.x, d.y, d.width, d.height);
+        }
+    }
+#endif
+    self.regionLog = log.count ? [log componentsJoinedByString:@", "] : @"none";
+    return division;
+}
+- (dm_split_layout)splitLayout {
+    CGRect b=self.view.bounds;UIEdgeInsets safe=self.view.safeAreaInsets;
+    CGRect division=[self divisionInBounds:b];
+    BOOL duo=b.size.height>b.size.width && (self.hingeStatus!=0 || !CGRectIsNull(division));
+    return dm_split_make(b.size.width,b.size.height,(dm_split_insets){safe.top,safe.left,safe.bottom,safe.right},duo,self.partiallyOpen,
+        !CGRectIsNull(division),CGRectIsNull(division)?(dm_display_rect){0,0,0,0}:(dm_display_rect){division.origin.x,division.origin.y,division.size.width,division.size.height});
+}
 - (void)updateDisplayGeometry {
     CGFloat scale=self.view.window.screen.nativeScale;
     if(!(scale>0))scale=self.view.traitCollection.displayScale;
-    dm_display_geometry g=totk_scene_picture(self.view.bounds.size.width,self.view.bounds.size.height,scale,runtime_ios_picture_aspect(),runtime_ios_live_display_profile());
+    dm_split_layout layout=[self splitLayout];
+    if(!layout.valid)return;   // transient zero/nonfinite bounds keep the last arrangement
+    // The live camera/HUD follows the picture area: the whole view in the overlay, the
+    // upper area in the split (about 1.43-1.47:1 on a half-folded Duo).
+    dm_display_rect area=layout.picture;dm_split_insets inset=layout.picture_insets;
+    UIEdgeInsets pictureInsets=UIEdgeInsetsMake(inset.top,inset.left,inset.bottom,inset.right);
+    [self.touchPad arrange:layout];   // controls in the controls rectangle; a new arrangement releases held touches
+    dm_display_geometry g=totk_scene_picture(area.width,area.height,scale,runtime_ios_picture_aspect(),runtime_ios_live_display_profile());
     if(g.valid){
-        CGRect picture=CGRectMake(g.picture.x,g.picture.y,g.picture.width,g.picture.height);
+        CGRect picture=CGRectMake(area.x+g.picture.x,area.y+g.picture.y,g.picture.width,g.picture.height);
         if(!CGRectEqualToRect(self.gameView.frame,picture)){
             [self.touchPad invalidateDisplayGeometry];
             self.gameView.frame=picture;
         }
-        if(runtime_ios_update_geometry((CAMetalLayer *)self.gameView.layer,self.gameView))
+        if(runtime_ios_update_geometry_insets((CAMetalLayer *)self.gameView.layer,self.gameView,pictureInsets))
             [self.touchPad invalidateDisplayGeometry];
     }
-    [self.fpsOverlay placeInBounds:self.view.bounds safeArea:self.view.safeAreaInsets];
+    // The FPS control sits at the picture area's safe top-left.
+    [self.fpsOverlay placeInBounds:CGRectMake(area.x,area.y,area.width,area.height) safeArea:pictureInsets];
+    NSString *line=[NSString stringWithFormat:@"%s, hinge %ld%s, divisions %@, picture area {{%g, %g}, {%g, %g}}, game %@, controls {{%g, %g}, {%g, %g}}",
+        layout.separated?"split":"overlay",(long)self.hingeStatus,self.partiallyOpen?" (half open)":"",self.regionLog?:@"none",
+        area.x,area.y,area.width,area.height,NSStringFromCGRect(self.gameView.frame),layout.controls.x,layout.controls.y,layout.controls.width,layout.controls.height];
+    if(![line isEqualToString:self.layoutLog]){self.layoutLog=line;fprintf(stderr,"[totk-layout] %s\n",line.UTF8String);}
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
@@ -117,7 +196,9 @@ void runtime_shortcut_help_toggle(void) {}
 }
 - (BOOL)prefersHomeIndicatorAutoHidden { return YES; }
 - (BOOL)prefersStatusBarHidden { return YES; }
-- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskLandscape; }
+// Every orientation the Info.plist allows (landscape on an iPhone, all four on an iPad); a
+// Duo's inner display can still present a portrait scene, which splits.
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskAll; }
 @end
 
 @interface TOTKScene : UIResponder <UIWindowSceneDelegate> @property(nonatomic,strong) UIWindow *window; @end

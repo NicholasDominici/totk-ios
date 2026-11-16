@@ -6,7 +6,9 @@
 
 typedef enum { TOTK_MOTION_OFF, TOTK_MOTION_CONTROLLER, TOTK_MOTION_DEVICE, TOTK_MOTION_AUTO } TOTKMotionMode;
 typedef enum { TOTK_SENSOR_NONE, TOTK_SENSOR_CONTROLLER, TOTK_SENSOR_DEVICE } TOTKMotionSource;
-typedef enum { TOTK_LANDSCAPE_UNKNOWN, TOTK_LANDSCAPE_LEFT, TOTK_LANDSCAPE_RIGHT } TOTKMotionOrientation;
+/* TOTK_PORTRAIT: a portrait interface (the picture-above-controls split on an iPhone
+   Duo, or an iPad in portrait). Only iOS 27 body-frame samples can use it. */
+typedef enum { TOTK_LANDSCAPE_UNKNOWN, TOTK_LANDSCAPE_LEFT, TOTK_LANDSCAPE_RIGHT, TOTK_PORTRAIT } TOTKMotionOrientation;
 enum { TOTK_MOTION_FRESH_NS=200000000, TOTK_MOTION_RECOVERY_NS=50000000 };
 typedef struct { double acc[3], rate[3]; uint64_t timestamp_ns; } TOTKMotionSample;
 typedef struct {
@@ -42,8 +44,13 @@ static inline int totk_motion_device_basis(TOTKMotionOrientation orientation,TOT
    frame, which is false on the iPhone Duo's inner display (a quarter turn: up/down and
    left/right swapped). Body-frame samples keep their axes; an unknown interface
    orientation still rejects them, so acquisition gating is unchanged. */
+static inline int totk_motion_orientation_usable(int body_frame,TOTKMotionOrientation orientation) {
+    return orientation==TOTK_LANDSCAPE_LEFT || orientation==TOTK_LANDSCAPE_RIGHT || (body_frame && orientation==TOTK_PORTRAIT);
+}
+/* A portrait interface works only with body-frame samples: the pad view is upright in
+   it, so its frame is still the picture's. Without a body (iOS 26) portrait rejects. */
 static inline int totk_motion_frame_basis(int body_frame,TOTKMotionOrientation orientation,TOTKMotionSample *sample) {
-    if(orientation!=TOTK_LANDSCAPE_LEFT && orientation!=TOTK_LANDSCAPE_RIGHT)return 0;
+    if(!totk_motion_orientation_usable(body_frame,orientation))return 0;
     return body_frame?1:totk_motion_device_basis(orientation,sample);
 }
 static inline void totk_motion_router_invalidate(TOTKMotionRouter *router) {

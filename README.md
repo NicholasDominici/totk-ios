@@ -9,6 +9,7 @@ The game's ARM64 code runs directly on the device. A small host implements the S
 - iPad: full-screen 4:3, starting at **1920 × 1440**.
 - iPhone: a **1920 × 1080** canvas fitted to the 239:110 display profile.
 - The iPad/Duo build follows landscape scene changes from 1:1 through 16:9 with paired camera, viewport and proportionate HUD updates. Unsupported layouts or scene shapes use a verified 4:3 fit. The wide-phone build keeps its separate 239:110 preparation. See [live geometry and evidence limits](docs/live-display.md).
+- On an iPhone Duo half folded like a laptop, or in a portrait scene, the picture sits above the fold and the touch controls below it. Landscape keeps the controls over the picture.
 - Touch controls and physical gamepads. DualSense adds separate handle haptics, motion aiming, light shield resistance and a bow curve that increases through the trigger pull.
 - Contextual hits, landings, conversations, weapon charge, swimming, climbing and skydive textures. Exact audio-derived identities and envelopes are generated locally from the game.
 - Optional CloudKit save handoff between your devices. Routine sync runs in the background after committed saves. Actual conflicting saves require a choice so progress is preserved.

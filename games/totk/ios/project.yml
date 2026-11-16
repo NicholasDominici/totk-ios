@@ -46,8 +46,15 @@ targets:
                 UISceneDelegateClassName: TOTKScene
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
-        UIRequiresFullScreen: true
+        # UIRequiresFullScreen is left out, as in nxnative e2fadf22: an iPad window can be
+        # resized and a Duo's inner display can present a portrait scene, which lays the
+        # picture above the controls (main.m, dm_split_layout.h).
         UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         UIStatusBarHidden: true

@@ -75,7 +75,10 @@ static inline int tc_locked_button(dm_tc_layout l,int full,dm_tc_point p) {
     }
     return -1;
 }
-static inline uint64_t tc_begin(TOTKTouchPolicy *s,dm_tc_layout l,double width,
+/* l.area is the controls rectangle: the whole view in the overlay, the lower
+   area in the split. A touch outside it (the picture above the controls, or the
+   fold band) is owned but drives nothing; TOTK has no game touch screen. */
+static inline uint64_t tc_begin(TOTKTouchPolicy *s,dm_tc_layout l,
     uint64_t id,dm_tc_point p,uint64_t now,unsigned simultaneous_gears) {
     if(!s->enabled || !id || l.unit<=0 || !isfinite(l.unit) || tc_contact(s,id) || !isfinite(p.x) || !isfinite(p.y))return 0;
     unsigned others=tc_gear_contacts(s)+simultaneous_gears;
@@ -90,7 +93,7 @@ static inline uint64_t tc_begin(TOTKTouchPolicy *s,dm_tc_layout l,double width,
         if(s->gear_id)return 0;
         s->gear_id=id;s->gear_token=dm_tc_gear_begin(&s->gear,p,now,others);return s->gear_token;
     }
-    if(s->pad_off)return 0;
+    if(s->pad_off || !dm_tc_contains(l.area,p))return 0;
     int button=tc_locked_button(l,s->full,p);
     if(button>=0){c->kind=TC_BUTTON;c->index=button;return 0;}
     double best=1,f=tc_distance(p,l.face)/((DM_TC_FACE_GAP+DM_TC_FACE_R*1.6)*l.unit);
@@ -100,7 +103,7 @@ static inline uint64_t tc_begin(TOTKTouchPolicy *s,dm_tc_layout l,double width,
         double d=tc_distance(p,l.left_stick)/(DM_TC_STICK_R*l.unit*DM_TC_STICK_GRAB);
         if(d<best){c->kind=TC_LEFT_STICK;c->origin=l.left_stick;}
     }
-    if(c->kind==TC_NONE && s->full && !tc_has_stick(s,TC_RIGHT_STICK) && p.x>=width*(1-DM_TC_RSWIPE))c->kind=TC_RIGHT_STICK;
+    if(c->kind==TC_NONE && s->full && !tc_has_stick(s,TC_RIGHT_STICK) && p.x>=l.area.x+l.area.width*(1-DM_TC_RSWIPE))c->kind=TC_RIGHT_STICK;
     return 0;
 }
 static inline void tc_move(TOTKTouchPolicy *s,dm_tc_layout l,uint64_t id,dm_tc_point p) {

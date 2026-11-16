@@ -86,7 +86,7 @@ static void start_controller(BOOL probe){
     if(probe){probeDeadline=runtime_now_ns()+200000000;recovery=(TOTKMotionRecovery){0};}
 }
 static void start_device(void){
-    if(deviceRunning || !device_available() || router.orientation==TOTK_LANDSCAPE_UNKNOWN)return;
+    if(deviceRunning || !device_available() || !totk_motion_orientation_usable(bodyFrame,router.orientation))return;
     deviceRunning=YES;uint64_t epoch=router.epoch,lease=++deviceLease;
     manager.deviceMotionUpdateInterval=0.01;
     [manager startDeviceMotionUpdatesUsingReferenceFrame:CMAttitudeReferenceFrameXArbitraryZVertical
@@ -134,14 +134,14 @@ static void reconcile(void){
         if(totk_motion_watchdog_expired(&router,startedAt,now)){
             TOTKMotionSource failed=router.selected;stalls++;invalidate();
             if(totk_motion_stall_fallback(router.requested,failed,device_available() &&
-                    router.orientation!=TOTK_LANDSCAPE_UNKNOWN)==TOTK_SENSOR_DEVICE)
+                    totk_motion_orientation_usable(bodyFrame,router.orientation))==TOTK_SENSOR_DEVICE)
                 select_source(TOTK_SENSOR_DEVICE);
             else retryAt=now+1000000000;
         }
     }
     if(router.selected==TOTK_SENSOR_NONE && now>=retryAt){
         TOTKMotionSource source=totk_motion_initial_source(router.requested,controller_available(),
-            device_available(),router.orientation!=TOTK_LANDSCAPE_UNKNOWN);
+            device_available(),totk_motion_orientation_usable(bodyFrame,router.orientation));
         if(source!=TOTK_SENSOR_NONE)select_source(source);
     }
     if(router.requested==TOTK_MOTION_AUTO && router.selected==TOTK_SENSOR_DEVICE && controller_available()){
@@ -180,7 +180,8 @@ void runtime_device_motion_focus(int active){
 void runtime_device_motion_orientation(int orientation){
     runtime_device_motion_start();
     TOTKMotionOrientation basis=orientation==UIInterfaceOrientationLandscapeLeft?TOTK_LANDSCAPE_LEFT:
-        orientation==UIInterfaceOrientationLandscapeRight?TOTK_LANDSCAPE_RIGHT:TOTK_LANDSCAPE_UNKNOWN;
+        orientation==UIInterfaceOrientationLandscapeRight?TOTK_LANDSCAPE_RIGHT:
+        orientation==UIInterfaceOrientationPortrait || orientation==UIInterfaceOrientationPortraitUpsideDown?TOTK_PORTRAIT:TOTK_LANDSCAPE_UNKNOWN;
     dispatch_async(motionQueue,^{if(router.orientation!=basis){router.orientation=basis;invalidate();retryAt=0;reconcile();report();}});
 }
 void runtime_device_motion_controller(GCController *controller){

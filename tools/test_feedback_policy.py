@@ -12,7 +12,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--generated-dir', type=Path, help='private verified build folder for observer/table tests')
     args = parser.parse_args()
-    tests = ['test_dualsense_feedback', 'test_haptic_cues', 'test_skydive_feedback', 'test_motion_sources', 'test_device_haptics', 'test_touch_controls', 'test_feedback_transport']
+    tests = ['test_dualsense_feedback', 'test_haptic_cues', 'test_skydive_feedback', 'test_motion_sources', 'test_device_haptics', 'test_touch_controls', 'test_split_layout', 'test_feedback_transport']
     if args.generated_dir:
         tests += ['test_gameplay_feedback', 'test_haptic_generated']
     with tempfile.TemporaryDirectory(prefix='totk-policy-tests-') as folder:

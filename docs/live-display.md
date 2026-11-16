@@ -45,6 +45,13 @@ requested. An unsupported scene shape still uses the fallback at once. Each
 hold/leave decision is logged as `[totk-live] hold|leave prepared fallback`, with
 the last rejected owner and reason, bounded to the first 64 and then powers of two.
 
+The iOS front end can also lay the picture above the controls: in a portrait
+scene, or on an iPhone Duo half folded over a horizontal fold (UIKit's division
+region, iOS 27.1), the picture area is the upper part of the screen (about
+1.43-1.47:1 on a Duo) and every touch control and the gear sit below the fold.
+That area is the live scene geometry, without a restart; landscape keeps the
+controls over a full-screen picture.
+
 The producer binds one completed camera/HUD generation to each native source.
 The renderer carries that immutable identity through processing and presentation.
 `mtl_present_geometry_changed()` advances an atomic epoch; the worker resets

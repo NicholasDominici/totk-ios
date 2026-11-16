@@ -87,6 +87,12 @@ int main(void){
         for(int i=0;i<3;i++){near(m.acc[i],d.acc[i]);near(m.rate[i],d.rate[i]);}
     }
     s=sample(clock_ns);assert(!totk_motion_frame_basis(1,TOTK_LANDSCAPE_UNKNOWN,&s));assert(!totk_motion_frame_basis(0,TOTK_LANDSCAPE_UNKNOWN,&s));
+    /* Portrait (the Duo split, iPad portrait): body-frame samples keep their axes; iOS 26's
+       landscape-only map rejects them, so device gyro is off there rather than rotated. */
+    {TOTKMotionSample b={{1,2,3},{4,5,6},clock_ns},m=b;assert(totk_motion_frame_basis(1,TOTK_PORTRAIT,&b));
+     near(b.acc[0],1);near(b.rate[1],5);assert(!totk_motion_frame_basis(0,TOTK_PORTRAIT,&m));
+     assert(totk_motion_orientation_usable(1,TOTK_PORTRAIT) && !totk_motion_orientation_usable(0,TOTK_PORTRAIT));
+     assert(!totk_motion_orientation_usable(1,TOTK_LANDSCAPE_UNKNOWN) && totk_motion_orientation_usable(0,TOTK_LANDSCAPE_RIGHT));}
     /* Duo inner display, landscape-left interface: a pitch about the picture's x axis stays on x
        (the hardware-frame map moved it to -y, swapping up/down and left/right). */
     {TOTKMotionSample p={{0,0,-1},{1,0,0},clock_ns};assert(totk_motion_frame_basis(1,TOTK_LANDSCAPE_LEFT,&p));

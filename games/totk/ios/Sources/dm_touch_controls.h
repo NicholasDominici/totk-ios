@@ -4,7 +4,7 @@
 #include <math.h>
 #include <stdint.h>
 
-#define DM_TC_VERSION 6
+#define DM_TC_VERSION 7
 #define DM_TC_ZL_X 44.0
 #define DM_TC_ZL_Y 40.0
 #define DM_TC_ZL_R 26.0
@@ -59,7 +59,13 @@ typedef struct { double x, y, width, height; } dm_tc_rect;
 typedef struct { double top, left, bottom, right; } dm_tc_insets;
 typedef struct {
     double unit;
-    dm_tc_rect safe, corner, gear;
+    // top_row: the shoulders and L3 / R3 keep only the top (and bottom) inset. The
+    // side insets are the Dynamic Island's (mid-edge) or the iPhone Duo's system
+    // sidebar and pushed the right shoulders inward; the top corners hold only the
+    // rounded screen corner, which DM_TC_ZL_X / DM_TC_L_X already clear.
+    // area: the rectangle this layout was made for (the whole view, or the lower
+    // controls rectangle of the picture-above-controls split), in view coordinates.
+    dm_tc_rect safe, corner, gear, top_row, area;
     dm_tc_point face, left_stick, dpad;
 } dm_tc_layout;
 
@@ -71,6 +77,8 @@ static inline dm_tc_layout dm_tc_make_layout(double width, double height, dm_tc_
     i.left = isfinite(i.left) ? fmax(0, fmin(i.left, width)) : 0;
     i.right = isfinite(i.right) ? fmax(0, fmin(i.right, width-i.left)) : 0;
     l.safe = (dm_tc_rect){i.left, i.top, width-i.left-i.right, height-i.top-i.bottom};
+    l.top_row = (dm_tc_rect){0, i.top, width, height-i.top-i.bottom};
+    l.area = (dm_tc_rect){0, 0, width, height};
     // Narrow/intermediate scenes must not grow controls from height alone.
     // Normal landscape phone/tablet geometry retains the accepted scale.
     l.unit = fmin(fmin(height / 430.0, 1.3), l.safe.width / 600.0);
@@ -84,18 +92,36 @@ static inline dm_tc_layout dm_tc_make_layout(double width, double height, dm_tc_
         l.safe.y+fmax(DM_TC_PILL_Y*l.unit-DM_TC_GEAR_SIZE/2, 0), DM_TC_GEAR_SIZE, DM_TC_GEAR_SIZE};
     return l;
 }
+// A controls rectangle inside a larger view (the picture-above-controls split,
+// dm_split_layout.h): the same layout computed for the area, in view coordinates.
+// separated: the split's controls keep their full safe area for the top row too,
+// as upstream's separated layout does.
+static inline dm_tc_layout dm_tc_make_area_layout(dm_tc_rect area, dm_tc_insets i, int separated) {
+    dm_tc_layout l = dm_tc_make_layout(area.width, area.height, i);
+    if (!(l.unit > 0) || !isfinite(area.x) || !isfinite(area.y)) return (dm_tc_layout){0};
+    if (separated) l.top_row = l.safe;
+    double dx = area.x, dy = area.y;
+    l.safe.x += dx; l.safe.y += dy; l.corner.x += dx; l.corner.y += dy;
+    l.gear.x += dx; l.gear.y += dy; l.top_row.x += dx; l.top_row.y += dy;
+    l.area.x += dx; l.area.y += dy;
+    l.face.x += dx; l.face.y += dy; l.left_stick.x += dx; l.left_stick.y += dy;
+    l.dpad.x += dx; l.dpad.y += dy;
+    return l;
+}
 static inline dm_tc_point dm_tc_face_position(dm_tc_layout l, int index) {
     double gap = DM_TC_FACE_GAP*l.unit;
     return (dm_tc_point){l.face.x+(index == 0 ? gap : index == 3 ? -gap : 0),
                          l.face.y+(index == 1 ? gap : index == 2 ? -gap : 0)};
 }
 static inline dm_tc_point dm_tc_shoulder(dm_tc_layout l, int right, int trigger) {
-    return (dm_tc_point){right ? l.safe.x+l.safe.width-(trigger?DM_TC_ZL_X:DM_TC_L_X)*l.unit :
-        l.safe.x+(trigger?DM_TC_ZL_X:DM_TC_L_X)*l.unit, l.safe.y+(trigger?DM_TC_ZL_Y:DM_TC_L_Y)*l.unit};
+    dm_tc_rect r = l.top_row;
+    return (dm_tc_point){right ? r.x+r.width-(trigger?DM_TC_ZL_X:DM_TC_L_X)*l.unit :
+        r.x+(trigger?DM_TC_ZL_X:DM_TC_L_X)*l.unit, r.y+(trigger?DM_TC_ZL_Y:DM_TC_L_Y)*l.unit};
 }
 static inline dm_tc_point dm_tc_click(dm_tc_layout l, int right) {
-    return (dm_tc_point){right ? l.safe.x+l.safe.width-DM_TC_CLICK_X*l.unit : l.safe.x+DM_TC_CLICK_X*l.unit,
-        l.safe.y+DM_TC_ZL_Y*l.unit};
+    dm_tc_rect r = l.top_row;
+    return (dm_tc_point){right ? r.x+r.width-DM_TC_CLICK_X*l.unit : r.x+DM_TC_CLICK_X*l.unit,
+        r.y+DM_TC_ZL_Y*l.unit};
 }
 static inline dm_tc_rect dm_tc_pill(dm_tc_layout l, int plus) {
     double w=DM_TC_PILL_W*l.unit, h=DM_TC_PILL_H*l.unit;

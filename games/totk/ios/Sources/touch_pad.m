@@ -1,5 +1,8 @@
 /* Odyssey-style touch layers backed by the canonical portable control contract.
-   Only runtime_touch_pad_set is used; physical GameController routing is untouched. */
+   Only runtime_touch_pad_set is used; physical GameController routing is untouched.
+   main.m arranges the pad (arrange:, dm_split_layout.h): over the full-screen picture
+   in the overlay, or in the lower controls rectangle of the portrait / half-folded Duo
+   split, where touches on the picture above drive nothing. */
 #import "touch_pad.h"
 #import <GameController/GameController.h>
 #import <QuartzCore/QuartzCore.h>
@@ -58,7 +61,7 @@ static CGPathRef arm(CGPoint c,CGFloat radius,CGFloat width,CGFloat inset,CGFloa
 }
 
 @implementation TOTKTouchPad {
-    TOTKTouchPolicy _policy;dm_tc_layout _layout;
+    TOTKTouchPolicy _policy;dm_tc_layout _layout;dm_split_layout _split;
     NSMutableSet<UITouch *> *_touches;
     CALayer *_controls;CAShapeLayer *_keys[TC_BUTTONS],*_ring,*_knob,*_gear;
     CATextLayer *_labels[TC_BUTTONS];UIImageView *_gearIcon;
@@ -102,6 +105,18 @@ static CGPathRef arm(CGPoint c,CGFloat radius,CGFloat width,CGFloat inset,CGFloa
 }
 - (void)dealloc { [NSNotificationCenter.defaultCenter removeObserver:self]; }
 - (void)invalidateDisplayGeometry { [self resetTouches];[self setNeedsLayout]; }
+- (void)arrange:(dm_split_layout)layout {
+    if(dm_split_equal(_split,layout))return;
+    _split=layout;[self resetTouches];[self setNeedsLayout];   // a finger held across a fold or rotation must not stay down
+}
+- (dm_tc_layout)makeTouchLayout {
+    if(_split.valid){   // view coordinates; the overlay's top row ignores side insets (dm_touch_controls.h top_row)
+        dm_display_rect c=_split.controls;dm_split_insets ci=_split.controls_insets;
+        return dm_tc_make_area_layout((dm_tc_rect){c.x,c.y,c.width,c.height},(dm_tc_insets){ci.top,ci.left,ci.bottom,ci.right},_split.separated);
+    }
+    UIEdgeInsets i=self.safeAreaInsets;
+    return dm_tc_make_layout(self.bounds.size.width,self.bounds.size.height,(dm_tc_insets){i.top,i.left,i.bottom,i.right});
+}
 - (void)resetTouches { tc_reset(&_policy);[_touches removeAllObjects];[self publish]; }
 - (void)diagnose:(NSString *)phase {
     uint64_t now=runtime_now_ns();unsigned gears=tc_gear_contacts(&_policy);
@@ -173,7 +188,7 @@ static CGPathRef arm(CGPoint c,CGFloat radius,CGFloat width,CGFloat inset,CGFloa
     for(UITouch *touch in touches)gearBegins+=dm_tc_contains(_layout.gear,location(touch,self));
     for(UITouch *touch in touches){
         dm_tc_point p=location(touch,self);unsigned otherGears=dm_tc_contains(_layout.gear,p) && gearBegins?gearBegins-1:0;
-        [_touches addObject:touch];tc_begin(&_policy,_layout,self.bounds.size.width,touchID(touch),p,runtime_now_ns(),otherGears);
+        [_touches addObject:touch];tc_begin(&_policy,_layout,touchID(touch),p,runtime_now_ns(),otherGears);
         if(dm_tc_contains(_layout.gear,p)){_gearEntries++;[self diagnose:@"gearBegin"];}
     }
     [self publish];
@@ -217,8 +232,8 @@ static CGPathRef arm(CGPoint c,CGFloat radius,CGFloat width,CGFloat inset,CGFloa
 - (void)layoutSubviews {
     [super layoutSubviews];
     if(_laidOut && (!CGSizeEqualToSize(_lastSize,self.bounds.size) || !UIEdgeInsetsEqualToEdgeInsets(_lastInsets,self.safeAreaInsets)))[self resetTouches];
-    _laidOut=YES;_lastSize=self.bounds.size;_lastInsets=self.safeAreaInsets;UIEdgeInsets i=self.safeAreaInsets;
-    _layout=dm_tc_make_layout(self.bounds.size.width,self.bounds.size.height,(dm_tc_insets){i.top,i.left,i.bottom,i.right});CGFloat u=_layout.unit;
+    _laidOut=YES;_lastSize=self.bounds.size;_lastInsets=self.safeAreaInsets;
+    _layout=[self makeTouchLayout];CGFloat u=_layout.unit;
     if(u<=0)return;
     [CATransaction begin];[CATransaction setDisableActions:YES];_controls.frame=self.layer.bounds;
     for(int b=0;b<TC_BUTTONS;b++)_keys[b].hidden=tc_full_only(b) && !_policy.full;

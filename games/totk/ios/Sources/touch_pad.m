@@ -4,6 +4,7 @@
    in the overlay, or in the lower controls rectangle of the portrait / half-folded Duo
    split, where touches on the picture above drive nothing. */
 #import "touch_pad.h"
+#import "DmDSSkin.h"
 #import <GameController/GameController.h>
 #import <QuartzCore/QuartzCore.h>
 #import <CoreText/CoreText.h>
@@ -65,6 +66,7 @@ static CGPathRef arm(CGPoint c,CGFloat radius,CGFloat width,CGFloat inset,CGFloa
     NSMutableSet<UITouch *> *_touches;
     CALayer *_controls;CAShapeLayer *_keys[TC_BUTTONS],*_ring,*_knob,*_gear;
     CATextLayer *_labels[TC_BUTTONS];UIImageView *_gearIcon;
+    DmDSSkin *_dsSkin;
     TOTKTouchSettingsElement *_gearElement;
     BOOL _active,_suspended,_laidOut;CGSize _lastSize;UIEdgeInsets _lastInsets;
     dispatch_queue_t _diagnosticsQueue;NSObject *_diagnosticLock;
@@ -82,6 +84,8 @@ static CGPathRef arm(CGPoint c,CGFloat radius,CGFloat width,CGFloat inset,CGFloa
             lineColor=[UIColor colorWithWhite:1 alpha:DM_TC_STROKE_ALPHA];ringColor=[UIColor colorWithWhite:1 alpha:DM_TC_RING_ALPHA];
             textColor=[UIColor colorWithWhite:1 alpha:DM_TC_TEXT_ALPHA];pressedTextColor=[UIColor colorWithWhite:1 alpha:DM_TC_PRESSED_TEXT_ALPHA];
         });
+        _dsSkin=[[DmDSSkin alloc] initWithTheme:DmDSSkinThemeTotK];
+        [_dsSkin attachToLayer:self.layer];
         _controls=[CALayer layer];[self.layer addSublayer:_controls];_ring=shape(_controls);_ring.fillColor=ringColor.CGColor;
         _knob=shape(_controls);CAShapeLayer *inner=[CAShapeLayer layer];inner.fillColor=nil;inner.strokeColor=lineColor.CGColor;inner.lineWidth=1.5;[_knob addSublayer:inner];
         NSString *names[TC_BUTTONS]={@"A",@"B",@"X",@"Y",@"L3",@"R3",@"L",@"R",@"ZL",@"ZR",@"+",@"−"};
@@ -237,7 +241,7 @@ static CGPathRef arm(CGPoint c,CGFloat radius,CGFloat width,CGFloat inset,CGFloa
     if(u<=0)return;
     [CATransaction begin];[CATransaction setDisableActions:YES];_controls.frame=self.layer.bounds;
     for(int b=0;b<TC_BUTTONS;b++)_keys[b].hidden=tc_full_only(b) && !_policy.full;
-    for(int b=TC_A;b<=TC_Y;b++){CGPoint c=point(dm_tc_face_position(_layout,b));path(_keys[b],circle(c,DM_TC_FACE_R*u));placeLabel(_labels[b],c,20*u);}
+    for(int b=TC_A;b<=TC_Y;b++){CGPoint c=point(dm_tc_face_position(_layout,b));path(_keys[b],circle(c,dm_tc_face_r(_layout)));placeLabel(_labels[b],c,20*u);}
     const int buttons[]={TC_ZL,TC_L,TC_ZR,TC_R,TC_MINUS,TC_PLUS,TC_L3,TC_R3};
     for(unsigned j=0;j<sizeof buttons/sizeof *buttons;j++){
         int b=buttons[j];CGPoint c=point(tc_button_center(_layout,b));
@@ -254,16 +258,42 @@ static CGPathRef arm(CGPoint c,CGFloat radius,CGFloat width,CGFloat inset,CGFloa
     CGRect gear=rect(_layout.gear);path(_gear,CGPathCreateWithRoundedRect(gear,gear.size.height/2,gear.size.height/2,NULL));
     _gearIcon.frame=CGRectMake(CGRectGetMidX(gear)-DM_TC_GEAR_ICON_SIZE/2,CGRectGetMidY(gear)-DM_TC_GEAR_ICON_SIZE/2,
         DM_TC_GEAR_ICON_SIZE,DM_TC_GEAR_ICON_SIZE);_gearElement.accessibilityFrameInContainerSpace=gear;
+    BOOL dsActive=_split.valid && _split.separated;
+    if(dsActive){
+        CGFloat deckTop=_split.picture.y+_split.picture.height;
+        CGRect deckRect=CGRectMake(0,deckTop,self.bounds.size.width,MAX(0,self.bounds.size.height-deckTop));
+        CGRect controlsRect=CGRectMake(_split.controls.x,_split.controls.y,_split.controls.width,_split.controls.height);
+        DmDSSkinGeometry g={0};
+        g.unit=u; g.deckRect=deckRect; g.controlsRect=controlsRect;
+        g.faceCenter=point(_layout.face); g.faceGap=dm_tc_face_gap(_layout); g.faceR=dm_tc_face_r(_layout);
+        g.stickCenter=point(_layout.left_stick); g.stickRingR=DM_TC_STICK_R*u; g.stickKnobR=DM_TC_KNOB_R*u;
+        g.dpadCenter=point(_layout.dpad); g.dpadR=DM_TC_DPAD_R*u; g.dpadArmW=DM_TC_ARM_W*u;
+        g.zlCenter=point(tc_button_center(_layout,TC_ZL)); g.zlR=DM_TC_ZL_R*u;
+        g.lCenter=point(tc_button_center(_layout,TC_L)); g.lR=DM_TC_L_R*u;
+        g.zrCenter=point(tc_button_center(_layout,TC_ZR)); g.zrR=DM_TC_ZL_R*u;
+        g.rCenter=point(tc_button_center(_layout,TC_R)); g.rR=DM_TC_L_R*u;
+        g.l3Center=point(tc_button_center(_layout,TC_L3)); g.l3R=DM_TC_CLICK_R*u;
+        g.r3Center=point(tc_button_center(_layout,TC_R3)); g.r3R=DM_TC_CLICK_R*u;
+        g.minusRect=rect(dm_tc_pill(_layout,0)); g.plusRect=rect(dm_tc_pill(_layout,1)); g.gearRect=gear;
+        g.showFull=_policy.full!=0; g.hideControls=_policy.pad_off!=0; g.showGear=YES;
+        [_dsSkin configureActive:YES geometry:g scale:self.traitCollection.displayScale];
+    }else{
+        DmDSSkinGeometry empty={0};
+        [_dsSkin configureActive:NO geometry:empty scale:self.traitCollection.displayScale];
+    }
+    _gear.hidden=dsActive; _gearIcon.hidden=dsActive;
     [CATransaction commit];[self refresh];
 }
 - (void)refresh {
     TOTKTouchOutput output=tc_output(&_policy,_layout);
-    [CATransaction begin];[CATransaction setDisableActions:YES];_controls.hidden=_policy.pad_off || _suspended || !_active;
+    [CATransaction begin];[CATransaction setDisableActions:YES];_controls.hidden=_dsSkin.active || _policy.pad_off || _suspended || !_active;
     for(int b=0;b<TC_BUTTONS;b++){BOOL down=(output.buttons>>b)&1;_keys[b].fillColor=(down?pressedColor:idleColor).CGColor;_labels[b].foregroundColor=(down?pressedTextColor:textColor).CGColor;}
     dm_tc_point offset={0};BOOL held=NO;
     for(unsigned j=0;j<TC_MAX_CONTACTS;j++)if(_policy.contacts[j].id && _policy.contacts[j].kind==TC_LEFT_STICK){held=YES;offset=tc_knob(&_policy.contacts[j],_layout);}
     _knob.position=CGPointMake(_layout.left_stick.x+offset.x,_layout.left_stick.y+offset.y);_knob.fillColor=(held?pressedColor:idleColor).CGColor;
-    _gear.fillColor=(_policy.gear.tracking && !_policy.gear.blocked?pressedColor:idleColor).CGColor;
+    BOOL gearOn=_policy.gear.tracking && !_policy.gear.blocked;
+    _gear.fillColor=(gearOn?pressedColor:idleColor).CGColor;
+    if(_dsSkin.active){[_dsSkin updateButtons:output.buttons stickOffset:CGPointMake(offset.x,offset.y) stickHeld:held gearActive:gearOn];}
     [CATransaction commit];
 }
 @end

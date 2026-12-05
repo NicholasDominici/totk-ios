@@ -49,7 +49,8 @@ static inline int tc_has_stick(const TOTKTouchPolicy *s,int kind) {
 }
 static inline uint64_t tc_face_bits(dm_tc_layout l,dm_tc_point p) {
     uint64_t bits=0;
-    for(int b=TC_A;b<=TC_Y;b++)if(tc_distance(p,dm_tc_face_position(l,b))<=DM_TC_FACE_R*l.unit*1.25)bits|=UINT64_C(1)<<b;
+    double r=dm_tc_face_r(l)*1.25;
+    for(int b=TC_A;b<=TC_Y;b++)if(tc_distance(p,dm_tc_face_position(l,b))<=r)bits|=UINT64_C(1)<<b;
     return bits;
 }
 static inline uint64_t tc_dpad_bits(dm_tc_layout l,dm_tc_point p) {
@@ -96,7 +97,7 @@ static inline uint64_t tc_begin(TOTKTouchPolicy *s,dm_tc_layout l,
     if(s->pad_off || !dm_tc_contains(l.area,p))return 0;
     int button=tc_locked_button(l,s->full,p);
     if(button>=0){c->kind=TC_BUTTON;c->index=button;return 0;}
-    double best=1,f=tc_distance(p,l.face)/((DM_TC_FACE_GAP+DM_TC_FACE_R*1.6)*l.unit);
+    double best=1,f=tc_distance(p,l.face)/(dm_tc_face_gap(l)+dm_tc_face_r(l)*1.6);
     if(f<=best){best=f;c->kind=TC_FACE;}
     if(s->full){double d=tc_distance(p,l.dpad)/(DM_TC_DPAD_R*l.unit*DM_TC_DPAD_GRAB);if(d<best){best=d;c->kind=TC_DPAD;}}
     if(!tc_has_stick(s,TC_LEFT_STICK)){

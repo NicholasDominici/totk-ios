@@ -17,6 +17,10 @@
 #define DM_TC_PAD_Y 82.0
 #define DM_TC_FACE_GAP 50.0
 #define DM_TC_FACE_R 27.0
+#define DM_TC_DS_FACE_X 92.0
+#define DM_TC_DS_PAD_Y 90.0
+#define DM_TC_DS_FACE_GAP 54.0
+#define DM_TC_DS_FACE_R 31.5
 #define DM_TC_PILL_DX 60.0
 #define DM_TC_PILL_HIT_PAD 8.0
 #define DM_TC_GEAR_GAP 5.0
@@ -67,6 +71,7 @@ typedef struct {
     // controls rectangle of the picture-above-controls split), in view coordinates.
     dm_tc_rect safe, corner, gear, top_row, area;
     dm_tc_point face, left_stick, dpad;
+    int separated;
 } dm_tc_layout;
 
 static inline dm_tc_layout dm_tc_make_layout(double width, double height, dm_tc_insets i) {
@@ -99,7 +104,12 @@ static inline dm_tc_layout dm_tc_make_layout(double width, double height, dm_tc_
 static inline dm_tc_layout dm_tc_make_area_layout(dm_tc_rect area, dm_tc_insets i, int separated) {
     dm_tc_layout l = dm_tc_make_layout(area.width, area.height, i);
     if (!(l.unit > 0) || !isfinite(area.x) || !isfinite(area.y)) return (dm_tc_layout){0};
-    if (separated) l.top_row = l.safe;
+    if (separated) {
+        l.separated = 1;
+        l.top_row = l.safe;
+        double bottom = l.corner.y + l.corner.height;
+        l.face = (dm_tc_point){l.corner.x + l.corner.width - DM_TC_DS_FACE_X * l.unit, bottom - DM_TC_DS_PAD_Y * l.unit};
+    }
     double dx = area.x, dy = area.y;
     l.safe.x += dx; l.safe.y += dy; l.corner.x += dx; l.corner.y += dy;
     l.gear.x += dx; l.gear.y += dy; l.top_row.x += dx; l.top_row.y += dy;
@@ -108,8 +118,14 @@ static inline dm_tc_layout dm_tc_make_area_layout(dm_tc_rect area, dm_tc_insets 
     l.dpad.x += dx; l.dpad.y += dy;
     return l;
 }
+static inline double dm_tc_face_gap(dm_tc_layout l) {
+    return (l.separated ? DM_TC_DS_FACE_GAP : DM_TC_FACE_GAP) * l.unit;
+}
+static inline double dm_tc_face_r(dm_tc_layout l) {
+    return (l.separated ? DM_TC_DS_FACE_R : DM_TC_FACE_R) * l.unit;
+}
 static inline dm_tc_point dm_tc_face_position(dm_tc_layout l, int index) {
-    double gap = DM_TC_FACE_GAP*l.unit;
+    double gap = dm_tc_face_gap(l);
     return (dm_tc_point){l.face.x+(index == 0 ? gap : index == 3 ? -gap : 0),
                          l.face.y+(index == 1 ? gap : index == 2 ? -gap : 0)};
 }

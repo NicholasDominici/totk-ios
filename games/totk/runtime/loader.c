@@ -332,9 +332,15 @@ static void relocate(Module *m) {
   if(r->kind==1027) { need(r->addend>=0&&(uint64_t)r->addend<m->key_off,"relative addend");v=(uintptr_t)m->base+r->addend;m->relative++; }
   else {
    need(r->kind==257||r->kind==1025||r->kind==1026,"relocation kind");
-   const Symbol *s=&m->symbols[r->symbol];void *p=r->kind==1026?runtime_observer(s->name):NULL;
-   if(!p)p=runtime_override(s->name);
-   if(p)p=runtime_hle_wrap_named(p,s->name);   /* host replacements run on the thread's host stack */
+   const Symbol *s=&m->symbols[r->symbol];
+   /* Observers (observed_main, observed_region, observed_pages, etc.) immediately call back into
+      guest code and must stay on the thread's fixed guest stack (never switching to the random
+      host pthread stack via runtime_hle_wrap_named, which broke cold-boot save-state loads). */
+   void *p=r->kind==1026?runtime_observer(s->name):NULL;
+   if(!p){
+    p=runtime_override(s->name);
+    if(p)p=runtime_hle_wrap_named(p,s->name);   /* host replacements run on the thread's host stack */
+   }
    if(!p)p=s->defined?(s->value<m->key_off?m->base+s->value:NULL):runtime_symbol(s->name);
    if(!p&&s->binding!=2){fprintf(stderr,"%s unresolved %s\n",m->name,s->name);runtime_fail("strong import unresolved");}
    if(!p)m->weak++;

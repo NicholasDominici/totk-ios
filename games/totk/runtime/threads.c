@@ -359,6 +359,7 @@ uint32_t svc_thread_main_init(void) {
     pthread_cond_init(&t->pcv, NULL);
     t->started = 1; t->prio = 44; t->core = 0; t->mask = 7; t->pt = pthread_self(); t->mport = pthread_mach_thread_np(t->pt);
     t->cur_core = -1;
+    t->hle_stack_top = dm_hle_stack_current_top();
     pthread_mutex_lock(&G); t->handle = h_new(O_THREAD, t); t->id = g_next_id++; t->all = g_all; g_all = t; core_take(t); pthread_mutex_unlock(&G);
     pthread_setspecific(g_keythr, t);
     qos_class_t qc = QOS_CLASS_UNSPECIFIED; int rp = 0;
@@ -846,6 +847,10 @@ static void ss_pause_sig_handler(int sig, siginfo_t *info, void *uctx) {
     if (t->sleeping) return;
 
     ucontext_t *uc = (ucontext_t *)uctx;
+    /* Never capture a guest thread while it is transiently executing a host HLE call on its
+       host pthread stack (which is outside guest memory and may hold host locks); return so
+       the thread finishes its host call and gets caught cleanly back in guest code. */
+    if (!dm_guest_as_contains((uintptr_t)__darwin_arm_thread_state64_get_sp(uc->uc_mcontext->__ss))) return;
     pthread_mutex_lock(&G);
     if (atomic_load_explicit(&t->pause_req, memory_order_acquire)) {
         const struct __darwin_arm_thread_state64 *ss = &uc->uc_mcontext->__ss;
@@ -1273,6 +1278,14 @@ int dm_thr_ss_stop_world(dm_ss_world_t *out) {
                 s->ctx.sp = s->svc_regs[100] ? (s->svc_regs[100] + 16) : 0;
                 s->ctx.pc = s->svc_pc;
                 s->ctx.x18_slot = t->ss_x18; s->ctx.tls_slot = t->ss_tls; s->ctx.tlr_slot = t->ss_tlr;
+            }
+            if (s->mode != DM_SS_THR_CALLER && s->mode != DM_SS_THR_EXITED && s->mode != DM_SS_THR_UNSTARTED) {
+                uintptr_t chk_sp = (s->mode == DM_SS_THR_SVC_WAIT && s->has_svc_regs && s->svc_regs[100])
+                    ? (uintptr_t)(s->svc_regs[100] + 16) : (uintptr_t)s->ctx.sp;
+                if (chk_sp && !dm_guest_as_contains(chk_sp)) {
+                    fprintf(stderr, "[totk-ss] WARNING: captured thread h=%#x mode=%d has non-guest sp=%#lx\n",
+                            s->handle, s->mode, (unsigned long)chk_sp);
+                }
             }
         }
         out->n_threads = k;

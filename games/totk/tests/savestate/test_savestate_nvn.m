@@ -17,6 +17,8 @@ static id<MTLDevice> g_tdev;
 static id<MTLCommandQueue> g_tq;
 static NSMutableArray<id<MTLTexture>> *g_live_texs;
 static int g_invalidated;
+static int g_preload_captured;
+static int g_ripple_triggered;
 
 void mtl_drain(void) {}
 void nvn_ss_drain_queue(void) {}
@@ -25,6 +27,11 @@ void mtl_ss_device_and_queue(id<MTLDevice> *dev_out, id<MTLCommandQueue> *q_out)
     if (q_out) *q_out = g_tq;
 }
 void mtl_ss_invalidate_after_restore(void) { g_invalidated++; }
+void mtl_ss_capture_preload_frame(id<MTLTexture> src, const int crop[4]) {
+    (void)crop;
+    if (src) g_preload_captured++;
+}
+void mtl_ss_trigger_load_ripple(void) { g_ripple_triggered++; }
 void own_ss_enum_live_textures(void (*cb)(id<MTLTexture> tex, void *ctx), void *ctx) {
     for (id<MTLTexture> t in g_live_texs) cb(t, ctx);
 }
@@ -143,8 +150,12 @@ int main(void) {
 
         /* 4. Restore GPU VRAM snapshot and verify 100% bit-exact match to Pattern A */
         g_invalidated = 0;
+        g_preload_captured = 0;
+        g_ripple_triggered = 0;
         assert(dm_nvn_ss_restore(snap, 0, 0, 0, 0) == 1);
         assert(g_invalidated == 1);
+        assert(g_preload_captured == 1);
+        assert(g_ripple_triggered == 1);
         readback_tex(rt8, read8, W, H, 4);
         readback_tex(rt16, read16, HW, HH, 8);
         assert(memcmp(read8, patA8, W * H * 4) == 0);

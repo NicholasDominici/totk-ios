@@ -373,11 +373,6 @@ static void totk_ss_ios_bridge_cb(int slot, int is_load, int ok, const char *msg
     CFTimeInterval _navNextTime;
     CFTimeInterval _aDownTime;
     BOOL _aHoldFired;
-
-    /* Save / load transition animation state */
-    BOOL _hasLoadOrigin;
-    CGPoint _loadOriginInWindow;
-    UIImage *_loadPreviewImage;
 }
 
 - (instancetype)init {
@@ -1005,107 +1000,6 @@ static CALayer *totk_ss_find_metal_layer(CALayer *layer) {
     }];
 }
 
-/* Subtle full-screen ripple wave + soft visual shift into the newly restored game state.
- * Hosted directly on the UIWindow so it flows smoothly across the entire screen as the strip dismisses. */
-- (void)playLoadRippleAnimation {
-    UIWindow *win = self.view.window;
-    if (!win) return;
-
-    CGRect winBounds = win.bounds;
-    CGRect gameRect = [self gameViewportRectInView:win];
-    CGPoint origin = _hasLoadOrigin ? _loadOriginInWindow : CGPointMake(CGRectGetMidX(gameRect), CGRectGetMidY(gameRect));
-    UIImage *previewImg = _loadPreviewImage;
-    _hasLoadOrigin = NO;
-    _loadPreviewImage = nil;
-
-    UIView *fxHost = [[UIView alloc] initWithFrame:winBounds];
-    fxHost.userInteractionEnabled = NO;
-    fxHost.backgroundColor = UIColor.clearColor;
-    fxHost.clipsToBounds = YES;
-    [win addSubview:fxHost];
-
-    CGFloat dx = MAX(origin.x, winBounds.size.width - origin.x);
-    CGFloat dy = MAX(origin.y, winBounds.size.height - origin.y);
-    CGFloat maxR = hypot(dx, dy) * 1.12;
-    CAMediaTimingFunction *easeOut = [CAMediaTimingFunction functionWithControlPoints:0.16f :1.0f :0.30f :1.0f];
-
-    if (previewImg) {
-        UIImageView *veil = [[UIImageView alloc] initWithFrame:gameRect];
-        veil.contentMode = UIViewContentModeScaleAspectFill;
-        veil.clipsToBounds = YES;
-        veil.image = previewImg;
-        veil.alpha = 0.58;
-        veil.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(1.032, 1.032), CGAffineTransformMakeTranslation(0, 6.0));
-        [fxHost addSubview:veil];
-
-        UIView *shimmer = [[UIView alloc] initWithFrame:gameRect];
-        shimmer.backgroundColor = [UIColor colorWithRed:0.86 green:0.95 blue:1.0 alpha:0.14];
-        shimmer.alpha = 1.0;
-        [fxHost addSubview:shimmer];
-
-        [UIView animateWithDuration:0.40 delay:0.0 options:UIViewAnimationOptionCurveEaseOut animations:^{
-            veil.transform = CGAffineTransformIdentity;
-            veil.alpha = 0.0;
-            shimmer.alpha = 0.0;
-        } completion:^(BOOL finished) {
-            (void)finished;
-            [veil removeFromSuperview];
-            [shimmer removeFromSuperview];
-        }];
-    }
-
-    void (^spawnRing)(CFTimeInterval, CFTimeInterval, CGFloat, CGFloat, CGFloat, UIColor *) =
-        ^(CFTimeInterval delay, CFTimeInterval dur, CGFloat startW, CGFloat endW, CGFloat peakAlpha, UIColor *tint) {
-        CAShapeLayer *ring = [CAShapeLayer layer];
-        ring.frame = winBounds;
-        ring.fillColor = UIColor.clearColor.CGColor;
-        ring.strokeColor = tint.CGColor;
-        ring.lineWidth = startW;
-        ring.opacity = 0.0f;
-        ring.shadowColor = tint.CGColor;
-        ring.shadowOpacity = 0.55f;
-        ring.shadowRadius = 14.0;
-        ring.shadowOffset = CGSizeZero;
-
-        CGRect r0 = CGRectMake(origin.x - 16.0, origin.y - 16.0, 32.0, 32.0);
-        CGRect r1 = CGRectMake(origin.x - maxR, origin.y - maxR, maxR * 2.0, maxR * 2.0);
-        CGPathRef p0 = [UIBezierPath bezierPathWithOvalInRect:r0].CGPath;
-        CGPathRef p1 = [UIBezierPath bezierPathWithOvalInRect:r1].CGPath;
-        ring.path = p1;
-        [fxHost.layer addSublayer:ring];
-
-        CFTimeInterval begin = CACurrentMediaTime() + delay;
-
-        CABasicAnimation *pathAnim = [CABasicAnimation animationWithKeyPath:@"path"];
-        pathAnim.fromValue = (__bridge id)p0;
-        pathAnim.toValue = (__bridge id)p1;
-
-        CABasicAnimation *widthAnim = [CABasicAnimation animationWithKeyPath:@"lineWidth"];
-        widthAnim.fromValue = @(startW);
-        widthAnim.toValue = @(endW);
-
-        CAKeyframeAnimation *opAnim = [CAKeyframeAnimation animationWithKeyPath:@"opacity"];
-        opAnim.values = @[@(0.0), @(peakAlpha), @(peakAlpha * 0.65), @(0.0)];
-        opAnim.keyTimes = @[@(0.0), @(0.14), @(0.55), @(1.0)];
-
-        CAAnimationGroup *grp = [CAAnimationGroup animation];
-        grp.animations = @[pathAnim, widthAnim, opAnim];
-        grp.duration = dur;
-        grp.beginTime = begin;
-        grp.timingFunction = easeOut;
-        grp.fillMode = kCAFillModeBoth;
-        grp.removedOnCompletion = NO;
-        [ring addAnimation:grp forKey:@"ssRipple"];
-    };
-
-    spawnRing(0.00, 0.58, 30.0, 2.0, 0.36, [UIColor colorWithRed:0.88 green:0.96 blue:1.0 alpha:1.0]);
-    spawnRing(0.08, 0.56, 14.0, 1.0, 0.22, UIColor.whiteColor);
-
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.70 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [fxHost removeFromSuperview];
-    });
-}
-
 - (void)saveSlot:(int)slot {
     if (_busySlot >= 0) return;
     _busySlot = slot;
@@ -1138,16 +1032,6 @@ static CALayer *totk_ss_find_metal_layer(CALayer *layer) {
 
 - (void)loadSlot:(int)slot {
     if (_busySlot >= 0) return;
-    TOTKSaveSlotCard *srcCard = [self cardForSlot:slot];
-    UIWindow *win = self.view.window;
-    if (srcCard && win) {
-        _loadOriginInWindow = [win convertPoint:CGPointMake(CGRectGetMidX(srcCard.bounds), CGRectGetMidY(srcCard.bounds)) fromView:srcCard];
-        _hasLoadOrigin = YES;
-        _loadPreviewImage = srcCard.info.thumb_path[0] ? [UIImage imageWithContentsOfFile:@(srcCard.info.thumb_path)] : nil;
-    } else {
-        _hasLoadOrigin = NO;
-        _loadPreviewImage = nil;
-    }
     _busySlot = slot;
     [self setStatus:nil error:NO];
     [self reloadStrip];
@@ -1161,11 +1045,8 @@ static CALayer *totk_ss_find_metal_layer(CALayer *layer) {
         strongSelf->_busySlot = -1;
         if (ok) {
             [[UINotificationFeedbackGenerator new] notificationOccurred:UINotificationFeedbackTypeSuccess];
-            [strongSelf playLoadRippleAnimation];
             [strongSelf handleDismiss];
         } else {
-            strongSelf->_hasLoadOrigin = NO;
-            strongSelf->_loadPreviewImage = nil;
             [strongSelf setStatus:msg error:YES];
             [strongSelf reloadStrip];
             [[UINotificationFeedbackGenerator new] notificationOccurred:UINotificationFeedbackTypeError];
@@ -1175,8 +1056,6 @@ static CALayer *totk_ss_find_metal_layer(CALayer *layer) {
     if (!dm_ss_request_load(slot, totk_ss_ios_bridge_cb, ptr)) {
         CFRelease(ptr);
         _busySlot = -1;
-        _hasLoadOrigin = NO;
-        _loadPreviewImage = nil;
         [self setStatus:@"Slot unavailable" error:YES];
         [self reloadStrip];
     }

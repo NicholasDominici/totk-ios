@@ -11026,7 +11026,8 @@ static pthread_mutex_t g_ss_fx_mu = PTHREAD_MUTEX_INITIALIZER;
 static __strong id<MTLTexture> g_ss_before_tex;
 static float g_ss_before_rect[4];
 static uint64_t g_ss_ripple_t0;
-static const uint64_t kSsRippleDurNs = 780000000ULL;
+static int g_ss_ripple_pending;
+static const uint64_t kSsRippleDurNs = 900000000ULL;
 static const uint64_t kSsRippleKeepNs = 200000000ULL;
 
 void mtl_ss_capture_preload_frame(id<MTLTexture> src, const int crop[4]) {
@@ -11073,20 +11074,26 @@ void mtl_ss_capture_preload_frame(id<MTLTexture> src, const int crop[4]) {
 
 void mtl_ss_trigger_load_ripple(void) {
     pthread_mutex_lock(&g_ss_fx_mu);
-    g_ss_ripple_t0 = now_ns();
-    if (!g_ss_ripple_t0) g_ss_ripple_t0 = 1;
+    g_ss_ripple_t0 = 0;
+    g_ss_ripple_pending = 1;
     pthread_mutex_unlock(&g_ss_fx_mu);
 }
 
 static id<MTLTexture> mtl_ss_ripple_params(float out_uv8[8], double aspect) {
     memset(out_uv8, 0, sizeof(float) * 8);
     pthread_mutex_lock(&g_ss_fx_mu);
+    uint64_t now = now_ns();
+    if (g_ss_ripple_pending) {
+        g_ss_ripple_pending = 0;
+        g_ss_ripple_t0 = now ? now : 1;
+        MLOG("savestate ripple: started on live present (prev=%dx%d)",
+             (int)g_ss_before_tex.width, (int)g_ss_before_tex.height);
+    }
     uint64_t t0 = g_ss_ripple_t0;
     if (!t0) {
         pthread_mutex_unlock(&g_ss_fx_mu);
         return nil;
     }
-    uint64_t now = now_ns();
     uint64_t dt = now > t0 ? (now - t0) : 0;
     if (dt >= kSsRippleDurNs) {
         if (dt >= kSsRippleDurNs + kSsRippleKeepNs) {

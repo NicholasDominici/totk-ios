@@ -36,6 +36,44 @@ static void *run_host(void *unused) { (void)unused; return (void *)(intptr_t)tot
 /* The desktop keyboard-overlay shortcut has no counterpart on iOS. */
 void runtime_shortcut_help_toggle(void) {}
 
+/* Keep game audio active even when the hardware silent/ringer switch is off. */
+static void totk_ios_audio_session(void) {
+    AVAudioSession *s = [AVAudioSession sharedInstance];
+    NSError *e = nil;
+    if (![s setCategory:AVAudioSessionCategoryPlayback error:&e]) {
+        fprintf(stderr, "[totk-audio] setCategory Playback failed: %s\n", e.localizedDescription.UTF8String);
+    }
+    [s setPreferredSampleRate:48000 error:nil];
+    [s setPreferredIOBufferDuration:0.005 error:nil];
+    e = nil;
+    if (![s setActive:YES error:&e]) {
+        fprintf(stderr, "[totk-audio] setActive failed: %s\n", e.localizedDescription.UTF8String);
+    }
+}
+
+static void totk_ios_audio_session_register_observers(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        [nc addObserverForName:AVAudioSessionInterruptionNotification
+                        object:[AVAudioSession sharedInstance]
+                         queue:nil
+                    usingBlock:^(NSNotification *note) {
+            NSNumber *typeVal = note.userInfo[AVAudioSessionInterruptionTypeKey];
+            if (typeVal && (AVAudioSessionInterruptionType)typeVal.unsignedIntegerValue == AVAudioSessionInterruptionTypeEnded) {
+                totk_ios_audio_session();
+            }
+        }];
+        [nc addObserverForName:AVAudioSessionMediaServicesWereResetNotification
+                        object:[AVAudioSession sharedInstance]
+                         queue:nil
+                    usingBlock:^(NSNotification *note) {
+            (void)note;
+            totk_ios_audio_session();
+        }];
+    });
+}
+
 @interface TOTKMetalView : UIView @end
 @implementation TOTKMetalView
 + (Class)layerClass { return CAMetalLayer.class; }
@@ -249,7 +287,7 @@ void totk_savestates_toggle(void) {
     self.window.rootViewController = [TOTKGameController new];
     [self.window makeKeyAndVisible];
 }
-- (void)sceneDidBecomeActive:(UIScene *)scene {runtime_device_motion_orientation((int)((UIWindowScene *)scene).interfaceOrientation);runtime_ios_foreground(1);[[TOTKCloudSave shared] checkForChanges];}
+- (void)sceneDidBecomeActive:(UIScene *)scene {totk_ios_audio_session();runtime_device_motion_orientation((int)((UIWindowScene *)scene).interfaceOrientation);runtime_ios_foreground(1);[[TOTKCloudSave shared] checkForChanges];}
 - (void)sceneDidEnterBackground:(UIScene *)scene {(void)scene;runtime_ios_foreground(0);[[TOTKCloudSave shared] flushForBackground];}
 @end
 
@@ -279,6 +317,8 @@ void totk_savestates_toggle(void) {
     dm_ss_init(ssDir.fileSystemRepresentation, "0100F2C0115B6000", "The Legend of Zelda: Tears of the Kingdom");
     NSString *log = [docs stringByAppendingPathComponent:@"log.txt"];
     if (freopen(log.fileSystemRepresentation,"w",stderr)) setvbuf(stderr,NULL,_IOLBF,0);
+    totk_ios_audio_session();
+    totk_ios_audio_session_register_observers();
     // Display profiles pair their signed camera/UI patches with device-local resolution preferences.
     NSString *maximum = [NSBundle.mainBundle objectForInfoDictionaryKey:@"TOTKOutputResolution"];
     if (maximum.length) {

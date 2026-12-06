@@ -15,10 +15,16 @@
 
 typedef struct { double top, left, bottom, right; } dm_split_insets;
 typedef struct {
-    int valid, separated;
+    int valid, separated, folded;
     dm_display_rect picture, controls;          // view coordinates
     dm_split_insets picture_insets, controls_insets;   // safe insets inside each rect
 } dm_split_layout;
+
+// iPhone Duo folded cover display in landscape (~678x466 pt): distinct from standard
+// wide phones (width >= 844 or height <= 390), iPads (width >= 1024), and Duo inner display (951x669).
+static inline int dm_split_is_duo_cover_landscape(double width, double height) {
+    return isfinite(width) && isfinite(height) && width > height && width >= 600 && width < 760 && height >= 430 && height < 520;
+}
 
 // A Duo in portrait keeps only the top inset for the game and its controls: the
 // side and bottom insets there belong to the system sidebar and fold, not to a
@@ -75,10 +81,24 @@ static inline dm_split_layout dm_split_make(double width, double height, dm_spli
     return l;
 }
 
+// Folded Duo cover display: keep picture_insets untouched (game HUD/FPS still respect safe areas),
+// while dropping side and bottom insets on controls so the folded gamepad hugs the edges identically
+// to unfolded vertical DS mode.
+static inline dm_split_layout dm_split_apply_folded(dm_split_layout l, int folded) {
+    if (!l.valid) return l;
+    l.folded = folded ? 1 : 0;
+    if (l.folded) {
+        l.controls_insets.left = 0;
+        l.controls_insets.right = 0;
+        l.controls_insets.bottom = 0;
+    }
+    return l;
+}
+
 static inline int dm_split_equal(dm_split_layout a, dm_split_layout b) {
 #define DM_SPLIT_R(r) (a.r.x == b.r.x && a.r.y == b.r.y && a.r.width == b.r.width && a.r.height == b.r.height)
 #define DM_SPLIT_I(i) (a.i.top == b.i.top && a.i.left == b.i.left && a.i.bottom == b.i.bottom && a.i.right == b.i.right)
-    return a.valid == b.valid && a.separated == b.separated && DM_SPLIT_R(picture) && DM_SPLIT_R(controls) &&
+    return a.valid == b.valid && a.separated == b.separated && a.folded == b.folded && DM_SPLIT_R(picture) && DM_SPLIT_R(controls) &&
         DM_SPLIT_I(picture_insets) && DM_SPLIT_I(controls_insets);
 #undef DM_SPLIT_R
 #undef DM_SPLIT_I

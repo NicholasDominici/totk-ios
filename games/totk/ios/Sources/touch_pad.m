@@ -116,7 +116,7 @@ static CGPathRef arm(CGPoint c,CGFloat radius,CGFloat width,CGFloat inset,CGFloa
 - (dm_tc_layout)makeTouchLayout {
     if(_split.valid){   // view coordinates; the overlay's top row ignores side insets (dm_touch_controls.h top_row)
         dm_display_rect c=_split.controls;dm_split_insets ci=_split.controls_insets;
-        return dm_tc_make_area_layout((dm_tc_rect){c.x,c.y,c.width,c.height},(dm_tc_insets){ci.top,ci.left,ci.bottom,ci.right},_split.separated);
+        return dm_tc_make_area_layout_ex((dm_tc_rect){c.x,c.y,c.width,c.height},(dm_tc_insets){ci.top,ci.left,ci.bottom,ci.right},_split.separated,_split.folded);
     }
     UIEdgeInsets i=self.safeAreaInsets;
     return dm_tc_make_layout(self.bounds.size.width,self.bounds.size.height,(dm_tc_insets){i.top,i.left,i.bottom,i.right});
@@ -252,8 +252,8 @@ static CGPathRef arm(CGPoint c,CGFloat radius,CGFloat width,CGFloat inset,CGFloa
     }
     const struct {int button;CGFloat angle;} arms[]={{TC_UP,0},{TC_RIGHT,M_PI_2},{TC_DOWN,M_PI},{TC_LEFT,-M_PI_2}};
     for(unsigned j=0;j<4;j++)path(_keys[arms[j].button],arm(point(_layout.dpad),DM_TC_DPAD_R*u,DM_TC_ARM_W*u,DM_TC_ARM_IN*u,arms[j].angle,6*u));
-    CGFloat sr=DM_TC_STICK_R*u; _ring.bounds=CGRectMake(0,0,2*sr,2*sr); path(_ring,circle(CGPointMake(sr,sr),sr)); _ring.position=point(_layout.left_stick);
-    CGFloat k=DM_TC_KNOB_R*u;
+    CGFloat sr=dm_tc_stick_r(_layout); _ring.bounds=CGRectMake(0,0,2*sr,2*sr); path(_ring,circle(CGPointMake(sr,sr),sr)); _ring.position=point(_layout.left_stick);
+    CGFloat k=dm_tc_knob_r(_layout);
     _knob.bounds=CGRectMake(0,0,2*k,2*k);path(_knob,circle(CGPointMake(k,k),k));
     CAShapeLayer *inner=(CAShapeLayer *)_knob.sublayers.firstObject;inner.frame=_knob.bounds;path(inner,circle(CGPointMake(k,k),k*.62));
     CGRect gear=rect(_layout.gear);path(_gear,CGPathCreateWithRoundedRect(gear,gear.size.height/2,gear.size.height/2,NULL));
@@ -267,7 +267,7 @@ static CGPathRef arm(CGPoint c,CGFloat radius,CGFloat width,CGFloat inset,CGFloa
         DmDSSkinGeometry g={0};
         g.unit=u; g.deckRect=deckRect; g.controlsRect=controlsRect;
         g.faceCenter=point(_layout.face); g.faceGap=dm_tc_face_gap(_layout); g.faceR=dm_tc_face_r(_layout);
-        g.stickCenter=point(_layout.left_stick); g.stickRingR=DM_TC_STICK_R*u; g.stickKnobR=DM_TC_KNOB_R*u;
+        g.stickCenter=point(_layout.left_stick); g.stickRingR=sr; g.stickKnobR=k;
         g.dpadCenter=point(_layout.dpad); g.dpadR=DM_TC_DPAD_R*u; g.dpadArmW=DM_TC_ARM_W*u;
         g.zlCenter=point(tc_button_center(_layout,TC_ZL)); g.zlR=DM_TC_ZL_R*u;
         g.lCenter=point(tc_button_center(_layout,TC_L)); g.lR=DM_TC_L_R*u;

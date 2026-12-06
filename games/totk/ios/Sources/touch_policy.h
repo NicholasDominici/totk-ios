@@ -77,7 +77,7 @@ static inline int tc_locked_button(dm_tc_layout l,int full,dm_tc_point p) {
     return -1;
 }
 static inline dm_tc_point tc_clamped_left_center(dm_tc_layout l, int full, dm_tc_point p) {
-    double R = DM_TC_STICK_R * l.unit;
+    double R = dm_tc_stick_r(l);
     double maxDrift = R * DM_TC_STICK_DRIFT;
     double dx = p.x - l.left_stick.x, dy = p.y - l.left_stick.y, d = hypot(dx, dy);
     if (d > maxDrift && d > 0.001) { dx *= maxDrift / d; dy *= maxDrift / d; }
@@ -120,7 +120,7 @@ static inline uint64_t tc_begin(TOTKTouchPolicy *s,dm_tc_layout l,
     if(f<=best){best=f;c->kind=TC_FACE;}
     if(s->full){double d=tc_distance(p,l.dpad)/(DM_TC_DPAD_R*l.unit*DM_TC_DPAD_GRAB);if(d<best){best=d;c->kind=TC_DPAD;}}
     if(!tc_has_stick(s,TC_LEFT_STICK)){
-        double d=tc_distance(p,l.left_stick)/(DM_TC_STICK_R*l.unit*DM_TC_STICK_GRAB);
+        double d=tc_distance(p,l.left_stick)/(dm_tc_stick_r(l)*DM_TC_STICK_GRAB);
         if(d<best){c->kind=TC_LEFT_STICK;c->origin=tc_clamped_left_center(l,s->full,p);}
     }
     if(c->kind==TC_NONE && l.separated && !tc_has_stick(s,TC_LEFT_STICK) && p.x<l.area.x+l.area.width*0.5){
@@ -152,7 +152,7 @@ static inline int tc_tap_settings(TOTKTouchPolicy *s,dm_tc_layout l,uint64_t id,
 }
 static inline dm_tc_point tc_knob(const TOTKTouchContact *c,dm_tc_layout l) {
     double dx=c->point.x-c->origin.x,dy=c->point.y-c->origin.y,d=hypot(dx,dy);
-    double radius=(c->kind==TC_LEFT_STICK?DM_TC_STICK_R:DM_TC_RSTICK_R)*l.unit;
+    double radius=(c->kind==TC_LEFT_STICK?dm_tc_stick_r(l):DM_TC_RSTICK_R*l.unit);
     if(d>radius){dx*=radius/d;dy*=radius/d;}
     return (dm_tc_point){dx,dy};
 }
@@ -165,7 +165,7 @@ static inline TOTKTouchOutput tc_output(const TOTKTouchPolicy *s,dm_tc_layout l)
         else if(c->kind==TC_DPAD)out.buttons|=tc_dpad_bits(l,c->point);
         else if(c->kind==TC_LEFT_STICK || c->kind==TC_RIGHT_STICK){
             dm_tc_point p=tc_knob(c,l);double d=hypot(p.x,p.y);
-            double radius=(c->kind==TC_LEFT_STICK?DM_TC_STICK_R:DM_TC_RSTICK_R)*l.unit,dz=radius*DM_TC_DEAD;
+            double radius=(c->kind==TC_LEFT_STICK?dm_tc_stick_r(l):DM_TC_RSTICK_R*l.unit),dz=radius*DM_TC_DEAD;
             if(d<=dz)continue;
             double m=fmin((d-dz)/(radius*DM_TC_FULL-dz),1)/d;
             int32_t x=(int32_t)lrint(p.x*m*32767),y=(int32_t)lrint(-p.y*m*32767);

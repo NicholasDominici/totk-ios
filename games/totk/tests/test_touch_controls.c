@@ -108,6 +108,21 @@ static void top_row_and_split(void){
     tc_begin(&s,split,1,(dm_tc_point){560,650},NOW,0);assert(tc_contact(&s,1)->kind==TC_RIGHT_STICK);
     tc_move(&s,split,1,(dm_tc_point){660,650});assert(tc_output(&s,split).rx>0);tc_reset(&s);
     uint64_t token=tc_begin(&s,split,1,gear(split),NOW,0);assert(token && tc_tap_settings(&s,split,1,gear(split)));tc_reset(&s);
+    /* Folded Duo cover display (678x466, asymmetric insets {0,84,34,0}): controls hug edges
+       identically to unfolded vertical with a 15% smaller left thumbstick; picture_insets stay intact. */
+    dm_tc_layout folded=dm_tc_make_area_layout_ex((dm_tc_rect){0,0,678,466},(dm_tc_insets){0,0,0,0},0,1);
+    assert(folded.folded && fabs(folded.unit-466.0/430.0)<1e-9);
+    assert(fabs(dm_tc_stick_r(folded)-DM_TC_STICK_R*0.85*folded.unit)<1e-9);
+    assert(fabs(dm_tc_knob_r(folded)-DM_TC_KNOB_R*0.85*folded.unit)<1e-9);
+    assert(fabs((folded.left_stick.x-dm_tc_stick_r(folded))-6.0*folded.unit)<1e-9);
+    assert(fabs((466.0-folded.left_stick.y-dm_tc_stick_r(folded))-6.0*folded.unit)<1e-9);
+    assert(fabs(dm_tc_face_gap(folded)-DM_TC_DS_FACE_GAP*folded.unit)<1e-9);
+    assert(fabs(dm_tc_face_r(folded)-DM_TC_DS_FACE_R*folded.unit)<1e-9);
+    assert(fabs(folded.gear.x+22.0-339.0)<1e-9);
+    assert(folded.dpad.x-DM_TC_DPAD_R*folded.unit > folded.left_stick.x+dm_tc_stick_r(folded)+15.0*folded.unit);
+    tc_begin(&s,folded,1,folded.left_stick,NOW,0);
+    tc_move(&s,folded,1,(dm_tc_point){folded.left_stick.x+dm_tc_stick_r(folded),folded.left_stick.y});
+    assert(tc_output(&s,folded).lx==32767 && tc_output(&s,folded).ly==0);tc_reset(&s);
     /* An invalid area gives no layout rather than controls at the origin. */
     assert(dm_tc_make_area_layout((dm_tc_rect){NAN,0,669,455.5},(dm_tc_insets){0},1).unit==0);
     assert(dm_tc_make_area_layout((dm_tc_rect){0,0,0,455.5},(dm_tc_insets){0},1).unit==0);

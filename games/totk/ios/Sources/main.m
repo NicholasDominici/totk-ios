@@ -176,8 +176,10 @@ void totk_savestates_toggle(void) {
     CGRect b=self.view.bounds;UIEdgeInsets safe=self.view.safeAreaInsets;
     CGRect division=[self divisionInBounds:b];
     BOOL duo=b.size.height>b.size.width && (self.hingeStatus!=0 || !CGRectIsNull(division));
-    return dm_split_make(b.size.width,b.size.height,(dm_split_insets){safe.top,safe.left,safe.bottom,safe.right},duo,self.partiallyOpen,
+    dm_split_layout l=dm_split_make(b.size.width,b.size.height,(dm_split_insets){safe.top,safe.left,safe.bottom,safe.right},duo,self.partiallyOpen,
         !CGRectIsNull(division),CGRectIsNull(division)?(dm_display_rect){0,0,0,0}:(dm_display_rect){division.origin.x,division.origin.y,division.size.width,division.size.height});
+    BOOL folded=(self.hingeStatus==1) || (l.valid && !l.separated && dm_split_is_duo_cover_landscape(b.size.width,b.size.height));
+    return dm_split_apply_folded(l,folded);
 }
 - (void)updateDisplayGeometry {
     CGFloat scale=self.view.window.screen.nativeScale;
@@ -201,8 +203,8 @@ void totk_savestates_toggle(void) {
     }
     // The FPS control sits at the picture area's safe top-left.
     [self.fpsOverlay placeInBounds:CGRectMake(area.x,area.y,area.width,area.height) safeArea:pictureInsets];
-    NSString *line=[NSString stringWithFormat:@"%s, hinge %ld%s, divisions %@, picture area {{%g, %g}, {%g, %g}}, game %@, controls {{%g, %g}, {%g, %g}}",
-        layout.separated?"split":"overlay",(long)self.hingeStatus,self.partiallyOpen?" (half open)":"",self.regionLog?:@"none",
+    NSString *line=[NSString stringWithFormat:@"%s, hinge %ld%s%s, divisions %@, picture area {{%g, %g}, {%g, %g}}, game %@, controls {{%g, %g}, {%g, %g}}",
+        layout.separated?"split":"overlay",(long)self.hingeStatus,self.partiallyOpen?" (half open)":"",layout.folded?" (folded)":"",self.regionLog?:@"none",
         area.x,area.y,area.width,area.height,NSStringFromCGRect(self.gameView.frame),layout.controls.x,layout.controls.y,layout.controls.width,layout.controls.height];
     if(![line isEqualToString:self.layoutLog]){self.layoutLog=line;fprintf(stderr,"[totk-layout] %s\n",line.UTF8String);}
 }

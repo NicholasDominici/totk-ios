@@ -13,31 +13,36 @@
 #define DM_TC_L_R 24.0
 #define DM_TC_DROP_TIP 1.45
 #define DM_TC_CORNER_IN 0.5
-#define DM_TC_FACE_X 81.0
-#define DM_TC_PAD_Y 82.0
+#define DM_TC_FACE_X 96.0
+#define DM_TC_PAD_Y 96.0
 #define DM_TC_FACE_GAP 50.0
 #define DM_TC_FACE_R 27.0
+#define DM_TC_DS_FACE_X 96.0
+#define DM_TC_DS_PAD_Y 96.0
+#define DM_TC_DS_FACE_GAP 54.0
+#define DM_TC_DS_FACE_R 31.5
 #define DM_TC_PILL_DX 60.0
 #define DM_TC_PILL_HIT_PAD 8.0
 #define DM_TC_GEAR_GAP 5.0
-#define DM_TC_PILL_Y 22.0
-#define DM_TC_PILL_W 50.0
+#define DM_TC_PILL_Y 24.0
+#define DM_TC_PILL_W 54.0
 #define DM_TC_PILL_H 28.0
-#define DM_TC_STICK_X 81.0
-#define DM_TC_STICK_R 77.0
-#define DM_TC_KNOB_R 30.0
-#define DM_TC_STICK_GRAB 1.4
-#define DM_TC_FULL 0.8
-#define DM_TC_DEAD 0.1
-#define DM_TC_LOW_X 231.0
+#define DM_TC_STICK_X 96.0
+#define DM_TC_STICK_R 90.0
+#define DM_TC_KNOB_R 35.0
+#define DM_TC_STICK_GRAB 1.55
+#define DM_TC_STICK_DRIFT 0.65
+#define DM_TC_FULL 0.78
+#define DM_TC_DEAD 0.09
+#define DM_TC_LOW_X 248.0
 #define DM_TC_LOW_Y 64.0
-#define DM_TC_DPAD_R 48.0
-#define DM_TC_ARM_W 17.0
+#define DM_TC_DPAD_R 46.0
+#define DM_TC_ARM_W 16.5
 #define DM_TC_ARM_IN 11.0
-#define DM_TC_DPAD_GRAB 1.3
-#define DM_TC_RSTICK_R 60.0
-#define DM_TC_RSWIPE (1.0 / 3.0)
-#define DM_TC_CLICK_X 102.0
+#define DM_TC_DPAD_GRAB 1.25
+#define DM_TC_RSTICK_R 64.0
+#define DM_TC_RSWIPE 0.5
+#define DM_TC_CLICK_X 106.0
 #define DM_TC_CLICK_R 17.0
 #define DM_TC_IDLE_ALPHA 0.06
 #define DM_TC_PRESSED_ALPHA 0.18
@@ -67,6 +72,7 @@ typedef struct {
     // controls rectangle of the picture-above-controls split), in view coordinates.
     dm_tc_rect safe, corner, gear, top_row, area;
     dm_tc_point face, left_stick, dpad;
+    int separated;
 } dm_tc_layout;
 
 static inline dm_tc_layout dm_tc_make_layout(double width, double height, dm_tc_insets i) {
@@ -99,7 +105,12 @@ static inline dm_tc_layout dm_tc_make_layout(double width, double height, dm_tc_
 static inline dm_tc_layout dm_tc_make_area_layout(dm_tc_rect area, dm_tc_insets i, int separated) {
     dm_tc_layout l = dm_tc_make_layout(area.width, area.height, i);
     if (!(l.unit > 0) || !isfinite(area.x) || !isfinite(area.y)) return (dm_tc_layout){0};
-    if (separated) l.top_row = l.safe;
+    if (separated) {
+        l.separated = 1;
+        l.top_row = l.safe;
+        double bottom = l.corner.y + l.corner.height;
+        l.face = (dm_tc_point){l.corner.x + l.corner.width - DM_TC_DS_FACE_X * l.unit, bottom - DM_TC_DS_PAD_Y * l.unit};
+    }
     double dx = area.x, dy = area.y;
     l.safe.x += dx; l.safe.y += dy; l.corner.x += dx; l.corner.y += dy;
     l.gear.x += dx; l.gear.y += dy; l.top_row.x += dx; l.top_row.y += dy;
@@ -108,8 +119,14 @@ static inline dm_tc_layout dm_tc_make_area_layout(dm_tc_rect area, dm_tc_insets 
     l.dpad.x += dx; l.dpad.y += dy;
     return l;
 }
+static inline double dm_tc_face_gap(dm_tc_layout l) {
+    return (l.separated ? DM_TC_DS_FACE_GAP : DM_TC_FACE_GAP) * l.unit;
+}
+static inline double dm_tc_face_r(dm_tc_layout l) {
+    return (l.separated ? DM_TC_DS_FACE_R : DM_TC_FACE_R) * l.unit;
+}
 static inline dm_tc_point dm_tc_face_position(dm_tc_layout l, int index) {
-    double gap = DM_TC_FACE_GAP*l.unit;
+    double gap = dm_tc_face_gap(l);
     return (dm_tc_point){l.face.x+(index == 0 ? gap : index == 3 ? -gap : 0),
                          l.face.y+(index == 1 ? gap : index == 2 ? -gap : 0)};
 }

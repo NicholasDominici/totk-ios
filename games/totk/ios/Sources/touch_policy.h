@@ -49,7 +49,8 @@ static inline int tc_has_stick(const TOTKTouchPolicy *s,int kind) {
 }
 static inline uint64_t tc_face_bits(dm_tc_layout l,dm_tc_point p) {
     uint64_t bits=0;
-    for(int b=TC_A;b<=TC_Y;b++)if(tc_distance(p,dm_tc_face_position(l,b))<=DM_TC_FACE_R*l.unit*1.25)bits|=UINT64_C(1)<<b;
+    double r=dm_tc_face_r(l)*1.25;
+    for(int b=TC_A;b<=TC_Y;b++)if(tc_distance(p,dm_tc_face_position(l,b))<=r)bits|=UINT64_C(1)<<b;
     return bits;
 }
 static inline uint64_t tc_dpad_bits(dm_tc_layout l,dm_tc_point p) {
@@ -75,6 +76,25 @@ static inline int tc_locked_button(dm_tc_layout l,int full,dm_tc_point p) {
     }
     return -1;
 }
+static inline dm_tc_point tc_clamped_left_center(dm_tc_layout l, int full, dm_tc_point p) {
+    double R = DM_TC_STICK_R * l.unit;
+    double maxDrift = R * DM_TC_STICK_DRIFT;
+    double dx = p.x - l.left_stick.x, dy = p.y - l.left_stick.y, d = hypot(dx, dy);
+    if (d > maxDrift && d > 0.001) { dx *= maxDrift / d; dy *= maxDrift / d; }
+    dm_tc_point c = { l.left_stick.x + dx, l.left_stick.y + dy };
+    double pad = R * 0.45;
+    if (l.area.width > 2 * pad && l.area.height > 2 * pad) {
+        if (c.x < l.area.x + pad) c.x = l.area.x + pad;
+        if (c.x > l.area.x + l.area.width - pad) c.x = l.area.x + l.area.width - pad;
+        if (c.y < l.area.y + pad) c.y = l.area.y + pad;
+        if (c.y > l.area.y + l.area.height - pad) c.y = l.area.y + l.area.height - pad;
+    }
+    if (full) {
+        double dpadGuard = l.dpad.x - DM_TC_DPAD_R * l.unit - R * 0.35;
+        if (dpadGuard > l.left_stick.x && c.x > dpadGuard) c.x = dpadGuard;
+    }
+    return c;
+}
 /* l.area is the controls rectangle: the whole view in the overlay, the lower
    area in the split. A touch outside it (the picture above the controls, or the
    fold band) is owned but drives nothing; TOTK has no game touch screen. */
@@ -96,12 +116,15 @@ static inline uint64_t tc_begin(TOTKTouchPolicy *s,dm_tc_layout l,
     if(s->pad_off || !dm_tc_contains(l.area,p))return 0;
     int button=tc_locked_button(l,s->full,p);
     if(button>=0){c->kind=TC_BUTTON;c->index=button;return 0;}
-    double best=1,f=tc_distance(p,l.face)/((DM_TC_FACE_GAP+DM_TC_FACE_R*1.6)*l.unit);
+    double best=1,f=tc_distance(p,l.face)/(dm_tc_face_gap(l)+dm_tc_face_r(l)*1.6);
     if(f<=best){best=f;c->kind=TC_FACE;}
     if(s->full){double d=tc_distance(p,l.dpad)/(DM_TC_DPAD_R*l.unit*DM_TC_DPAD_GRAB);if(d<best){best=d;c->kind=TC_DPAD;}}
     if(!tc_has_stick(s,TC_LEFT_STICK)){
         double d=tc_distance(p,l.left_stick)/(DM_TC_STICK_R*l.unit*DM_TC_STICK_GRAB);
-        if(d<best){c->kind=TC_LEFT_STICK;c->origin=l.left_stick;}
+        if(d<best){c->kind=TC_LEFT_STICK;c->origin=tc_clamped_left_center(l,s->full,p);}
+    }
+    if(c->kind==TC_NONE && l.separated && !tc_has_stick(s,TC_LEFT_STICK) && p.x<l.area.x+l.area.width*0.5){
+        c->kind=TC_LEFT_STICK;c->origin=tc_clamped_left_center(l,s->full,p);
     }
     if(c->kind==TC_NONE && s->full && !tc_has_stick(s,TC_RIGHT_STICK) && p.x>=l.area.x+l.area.width*(1-DM_TC_RSWIPE))c->kind=TC_RIGHT_STICK;
     return 0;

@@ -3,18 +3,24 @@
    advances it in real time (one 5 ms frame per render tick, signalling the frame event) and writes the
    output status the client expects. Sample mixing to CoreAudio is done by audio_mixer.c. */
 #include "runtime.h"
+#include "savestate.h"
 #include "ipc.h"
 #include "audio_renderer.h"
 #include "audio_mixer.h"
 #include "audio_reverb.h"
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <mach/mach.h>
 #include <pthread/qos.h>
+extern void dm_audio_mixer_ss_mute(int on);
+static _Atomic int g_audren_ss_paused, g_audren_ss_in_render;
+static pthread_mutex_t g_audren_list_mu = PTHREAD_MUTEX_INITIALIZER;
+static AudioRenderer *g_audren_active[8];
 extern void runtime_gameplay_feedback_audio(uint64_t address,uint64_t size,uint64_t now_ns) __attribute__((weak_import));
 extern void runtime_gameplay_feedback_audio_cue(uint64_t address,uint64_t size,uint64_t now_ns,float pitch) __attribute__((weak_import));
 
@@ -264,20 +270,30 @@ static void *render_thread(void *p) {
     const double frame = (double)r->param.sample_count / r->param.sample_rate;
     struct timespec next; clock_gettime(CLOCK_MONOTONIC, &next);
     while (__atomic_load_n(&r->running, __ATOMIC_ACQUIRE)) {
-        pthread_mutex_lock(&r->lock);
-        if (r->state == 0) {
-            audio_voices_prepare(r);
-            audio_mixer_render(r, frame);
-            for (int i = 0; i < r->param.voice_count; i++) advance_voice(r, &r->voices[i], frame);
-            r->elapsed_frames++;
-            if (r->stop_released + r->empty_played + r->flushed != r->logged_released && r->elapsed_frames % 1000 == 0) {
-                r->logged_released = r->stop_released + r->empty_played + r->flushed;
-                fprintf(stderr, "[totk-audio] wave buffers given back: %llu by stopped voices, %llu without samples, %llu flushed (since start)\n",
-                        (unsigned long long)r->stop_released, (unsigned long long)r->empty_played, (unsigned long long)r->flushed);
-            }
+        if (atomic_load_explicit(&g_audren_ss_paused, memory_order_acquire)) {
+            struct timespec ps = {0, 2000000};
+            nanosleep(&ps, NULL);
+            clock_gettime(CLOCK_MONOTONIC, &next);
+            continue;
         }
-        pthread_mutex_unlock(&r->lock);
-        runtime_event_signal(r->event);
+        atomic_fetch_add_explicit(&g_audren_ss_in_render, 1, memory_order_seq_cst);
+        if (!atomic_load_explicit(&g_audren_ss_paused, memory_order_seq_cst)) {
+            pthread_mutex_lock(&r->lock);
+            if (r->state == 0) {
+                audio_voices_prepare(r);
+                audio_mixer_render(r, frame);
+                for (int i = 0; i < r->param.voice_count; i++) advance_voice(r, &r->voices[i], frame);
+                r->elapsed_frames++;
+                if (r->stop_released + r->empty_played + r->flushed != r->logged_released && r->elapsed_frames % 1000 == 0) {
+                    r->logged_released = r->stop_released + r->empty_played + r->flushed;
+                    fprintf(stderr, "[totk-audio] wave buffers given back: %llu by stopped voices, %llu without samples, %llu flushed (since start)\n",
+                            (unsigned long long)r->stop_released, (unsigned long long)r->empty_played, (unsigned long long)r->flushed);
+                }
+            }
+            pthread_mutex_unlock(&r->lock);
+            runtime_event_signal(r->event);
+        }
+        atomic_fetch_sub_explicit(&g_audren_ss_in_render, 1, memory_order_release);
         uint64_t ns = (uint64_t)(frame * 1e9);
         next.tv_nsec += (long)ns; while (next.tv_nsec >= 1000000000L) { next.tv_nsec -= 1000000000L; next.tv_sec++; }
         struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
@@ -325,6 +341,9 @@ static void renderer_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *r
 }
 static void renderer_close(void *p) {
     AudioRenderer *r = p;
+    pthread_mutex_lock(&g_audren_list_mu);
+    for (int i = 0; i < 8; i++) if (g_audren_active[i] == r) g_audren_active[i] = NULL;
+    pthread_mutex_unlock(&g_audren_list_mu);
     __atomic_store_n(&r->running, 0, __ATOMIC_RELEASE); pthread_join(r->thread, NULL);
     audio_mixer_close(r);
     free(r->voices); free(r->pools); free(r->mixes); free(r->sinks); free(r->effects); free(r->channels); free(r);
@@ -338,6 +357,9 @@ static void manager_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs
         need(rq->ncopy >= 1, "OpenAudioRenderer handles");
         AudioRenderer *r = renderer_new(&p);
         r->running = 1; audio_mixer_open(r);
+        pthread_mutex_lock(&g_audren_list_mu);
+        for (int i = 0; i < 8; i++) if (!g_audren_active[i]) { g_audren_active[i] = r; break; }
+        pthread_mutex_unlock(&g_audren_list_mu);
         need(pthread_create(&r->thread, NULL, render_thread, r) == 0, "render thread");
         fprintf(stderr, "[totk-audio] renderer open %d Hz x%d, voices %d effects %d submixes %d sinks %d splitters %d/%d REV%d\n", p.sample_rate, p.sample_count,
                 p.voice_count, p.effect_count, p.submix_count, p.sink_count, p.splitter_count, p.splitter_destination_count, revision_number(p.revision));
@@ -348,6 +370,149 @@ static void manager_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs
     case 2: case 4: rs->move[rs->nmove++] = runtime_ipc_new_session("IAudioDevice", audio_device_handler, NULL, NULL); return;
     default: ipc_unimplemented(s, rq);
     }
+}
+
+/* ---------- Save State audio pause / serialization / cold-boot session rebinding ---------- */
+void dm_audio_ss_pause(int on) {
+    dm_audio_mixer_ss_mute(on);
+    atomic_store_explicit(&g_audren_ss_paused, on ? 1 : 0, memory_order_seq_cst);
+    if (on) {
+        while (atomic_load_explicit(&g_audren_ss_in_render, memory_order_acquire) > 0) {
+            struct timespec ts = {0, 100000};
+            nanosleep(&ts, NULL);
+        }
+    }
+}
+
+typedef struct {
+    AudrenParameter param;
+    uint32_t revision;
+    uint32_t state;
+    uint32_t event;
+    uint32_t time_limit;
+    uint64_t elapsed_frames;
+    uint32_t n_voices;
+    uint32_t n_pools;
+    uint32_t n_mixes;
+    uint32_t n_sinks;
+    uint32_t n_effects;
+    uint32_t n_channels;
+} ss_audren_hdr_t;
+
+int dm_audio_ss_save(uint8_t **buf_out, size_t *len_out) {
+    if (buf_out) *buf_out = NULL;
+    if (len_out) *len_out = 0;
+    pthread_mutex_lock(&g_audren_list_mu);
+    AudioRenderer *r = NULL;
+    for (int i = 0; i < 8; i++) if (g_audren_active[i]) { r = g_audren_active[i]; break; }
+    pthread_mutex_unlock(&g_audren_list_mu);
+    if (!r) return 1;
+
+    pthread_mutex_lock(&r->lock);
+    ss_audren_hdr_t hdr;
+    memset(&hdr, 0, sizeof hdr);
+    hdr.param = r->param;
+    hdr.revision = r->revision;
+    hdr.state = r->state;
+    hdr.event = r->event;
+    hdr.time_limit = r->time_limit;
+    hdr.elapsed_frames = r->elapsed_frames;
+    hdr.n_voices = (uint32_t)r->param.voice_count;
+    hdr.n_pools = (uint32_t)r->param.effect_count + 4u * (uint32_t)r->param.voice_count;
+    hdr.n_mixes = (uint32_t)r->param.submix_count + 1u;
+    hdr.n_sinks = (uint32_t)r->param.sink_count;
+    hdr.n_effects = (uint32_t)(r->param.effect_count ? r->param.effect_count : 1);
+    hdr.n_channels = (uint32_t)r->param.voice_count * 6u;
+
+    size_t sv = hdr.n_voices * sizeof(*r->voices);
+    size_t sp = hdr.n_pools * sizeof(*r->pools);
+    size_t sm = hdr.n_mixes * sizeof(*r->mixes);
+    size_t ss = hdr.n_sinks * sizeof(*r->sinks);
+    size_t se = hdr.n_effects * sizeof(*r->effects);
+    size_t sc = hdr.n_channels * sizeof(*r->channels);
+    size_t tot = sizeof(hdr) + sv + sp + sm + ss + se + sc;
+    uint8_t *buf = malloc(tot);
+    if (buf) {
+        size_t off = 0;
+        memcpy(buf + off, &hdr, sizeof hdr); off += sizeof hdr;
+        memcpy(buf + off, r->voices, sv); off += sv;
+        memcpy(buf + off, r->pools, sp); off += sp;
+        memcpy(buf + off, r->mixes, sm); off += sm;
+        memcpy(buf + off, r->sinks, ss); off += ss;
+        memcpy(buf + off, r->effects, se); off += se;
+        memcpy(buf + off, r->channels, sc); off += sc;
+        *buf_out = buf;
+        *len_out = off;
+    }
+    pthread_mutex_unlock(&r->lock);
+    return buf != NULL;
+}
+
+int dm_audio_ss_restore(const uint8_t *buf, size_t len) {
+    if (!buf || len < sizeof(ss_audren_hdr_t)) return 1;
+    ss_audren_hdr_t hdr;
+    memcpy(&hdr, buf, sizeof hdr);
+    size_t sv = hdr.n_voices * sizeof(ServerVoice);
+    size_t sp = hdr.n_pools * sizeof(uint32_t);
+    size_t sm = hdr.n_mixes * sizeof(AudrenMixIn);
+    size_t ss = hdr.n_sinks * sizeof(AudrenSinkIn);
+    size_t se = hdr.n_effects * sizeof(AudrenEffectIn);
+    size_t sc = hdr.n_channels * sizeof(AudrenChannelIn);
+    if (sizeof(hdr) + sv + sp + sm + ss + se + sc > len) return 0;
+
+    pthread_mutex_lock(&g_audren_list_mu);
+    AudioRenderer *r = NULL;
+    for (int i = 0; i < 8; i++) if (g_audren_active[i]) { r = g_audren_active[i]; break; }
+    if (!r) {
+        r = renderer_new(&hdr.param);
+        r->running = 1;
+        audio_mixer_open(r);
+        g_audren_active[0] = r;
+        need(pthread_create(&r->thread, NULL, render_thread, r) == 0, "render thread");
+    }
+    pthread_mutex_unlock(&g_audren_list_mu);
+
+    pthread_mutex_lock(&r->lock);
+    r->revision = hdr.revision;
+    r->state = hdr.state;
+    r->event = hdr.event;
+    r->time_limit = hdr.time_limit;
+    r->elapsed_frames = hdr.elapsed_frames;
+    if ((uint32_t)r->param.voice_count == hdr.n_voices &&
+        (uint32_t)(r->param.submix_count + 1) == hdr.n_mixes &&
+        (uint32_t)r->param.sink_count == hdr.n_sinks &&
+        (uint32_t)(r->param.effect_count ? r->param.effect_count : 1) == hdr.n_effects) {
+        size_t off = sizeof(hdr);
+        memcpy(r->voices, buf + off, sv); off += sv;
+        memcpy(r->pools, buf + off, sp); off += sp;
+        memcpy(r->mixes, buf + off, sm); off += sm;
+        memcpy(r->sinks, buf + off, ss); off += ss;
+        memcpy(r->effects, buf + off, se); off += se;
+        memcpy(r->channels, buf + off, sc);
+    }
+    audio_mixer_set_running(r, r->state == 0);
+    pthread_mutex_unlock(&r->lock);
+    return 1;
+}
+
+void *dm_audio_ss_recreate_session(const char *name) {
+    if (!name) return NULL;
+    if (!strcmp(name, "IAudioDevice")) {
+        IpcSession *s = calloc(1, sizeof *s);
+        if (s) *s = (IpcSession){"IAudioDevice", audio_device_handler, NULL, NULL};
+        return s;
+    }
+    if (!strcmp(name, "IAudioRenderer")) {
+        pthread_mutex_lock(&g_audren_list_mu);
+        AudioRenderer *r = NULL;
+        for (int i = 0; i < 8; i++) if (g_audren_active[i]) { r = g_audren_active[i]; break; }
+        pthread_mutex_unlock(&g_audren_list_mu);
+        if (!r) return NULL;
+        IpcSession *s = calloc(1, sizeof *s);
+        if (s) *s = (IpcSession){"IAudioRenderer", renderer_handler, r, NULL};
+        return s;
+    }
+    return NULL;
 }
 
 void runtime_audio_register(void) { runtime_ipc_register("audren:u", manager_handler, NULL, NULL); }

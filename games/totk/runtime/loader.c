@@ -146,6 +146,19 @@ int runtime_module_ss_enum_spans(dm_ss_mem_span_t *out,int max_spans){
  pthread_mutex_unlock(&module_permission_lock);
  return n;
 }
+uint32_t runtime_ss_get_modules(dm_ss_mod_rec_t *out,uint32_t max_mods){
+ uint32_t n=0;
+ for(unsigned i=0;i<NM&&n<max_mods;i++){
+  if(out){
+   memset(&out[n],0,sizeof out[n]);
+   strlcpy(out[n].name,modules[i].name,sizeof out[n].name);
+   out[n].base=(uint64_t)(uintptr_t)modules[i].base;
+   out[n].size=(uint64_t)modules[i].size;
+  }
+  n++;
+ }
+ return n;
+}
 void runtime_describe_address(uint64_t a,char *out,size_t n){for(unsigned i=0;i<NM;i++)if(a>=(uintptr_t)modules[i].base&&a<(uintptr_t)modules[i].base+modules[i].size){snprintf(out,n,"%s+0x%llx",modules[i].name,(unsigned long long)(a-(uintptr_t)modules[i].base));return;}Dl_info di;if(dladdr((void *)(uintptr_t)a,&di)&&di.dli_sname){snprintf(out,n,"%s+0x%llx",di.dli_sname,(unsigned long long)(a-(uintptr_t)di.dli_saddr));return;}snprintf(out,n,"0x%llx",(unsigned long long)a);}
 /* Guest frame-pointer chain. Guest threads run on guest stacks (not the host pthread stack), so frames are read with
    mach_vm_read_overwrite (a bad pointer ends the walk instead of faulting); the chain must grow upwards. */
@@ -158,6 +171,39 @@ void runtime_trace_guest(uint64_t fp,uint64_t lr) {
  }
 }
 static void *required(const char *name) { void *p=runtime_symbol(name);if(!p){fprintf(stderr,"missing %s\n",name);runtime_fail("required symbol");}return p; }
+/* Deterministic fixed module VA bases starting at 0x7200000000 (below 2^39 HIPC limit, above low_space
+   at 0x7000000000..0x7180000000) so module addresses match bit-for-bit across cold-boot launches. */
+static const uintptr_t g_mod_bases[] = { 0x7200000000ULL, 0x7300000000ULL, 0x7400000000ULL, 0x150000000ULL, 0x160000000ULL };
+static int g_mod_region_idx = -1;
+static uintptr_t g_mod_cursor = 0;
+
+static mach_vm_address_t alloc_module_va(size_t total) {
+ mach_vm_size_t step = (mach_vm_size_t)((total + 0xFFFFFFULL) & ~0xFFFFFFULL);
+ mach_vm_address_t base = 0;
+ kern_return_t kr = KERN_FAILURE;
+ if (g_mod_region_idx >= 0) {
+  base = (mach_vm_address_t)g_mod_cursor;
+  kr = mach_vm_allocate(mach_task_self(), &base, total, VM_FLAGS_FIXED);
+  if (kr == KERN_SUCCESS) g_mod_cursor += (uintptr_t)step;
+ }
+ if (kr != KERN_SUCCESS) {
+  for (int i = 0; i < (int)(sizeof(g_mod_bases) / sizeof(g_mod_bases[0])); i++) {
+   base = (mach_vm_address_t)g_mod_bases[i];
+   kr = mach_vm_allocate(mach_task_self(), &base, total, VM_FLAGS_FIXED);
+   if (kr == KERN_SUCCESS) {
+    g_mod_region_idx = i;
+    g_mod_cursor = (uintptr_t)base + (uintptr_t)step;
+    break;
+   }
+  }
+ }
+ if (kr != KERN_SUCCESS) {
+  base = 0;
+  need(mach_vm_allocate(mach_task_self(), &base, total, VM_FLAGS_ANYWHERE) == KERN_SUCCESS, "reserve module range");
+ }
+ return base;
+}
+
 #if TARGET_OS_IPHONE
 /* iOS: code written into memory at run time cannot execute, so ios/tools/gen_embed.py compiles each rewritten image into
    this executable: the text (with the game patches already applied on the Mac, TOTK_EXPORT_IOS) and the patch area go
@@ -190,7 +236,7 @@ static void map_module(Module *m,const char *dir) {
  digest_hex(w,zw,hex);need(!strcmp(hex,e->w),"embedded data SHA256 differs from verified rewrite");
  digest_hex(x1,z1,hex);need(!strcmp(hex,e->x1),"embedded patch area SHA256 differs from verified rewrite");
  m->size=page_up(m->file_size)+(!strcmp(m->name,"main")?0x4000:0);
- mach_vm_address_t base=0;need(mach_vm_allocate(mach_task_self(),&base,m->size,VM_FLAGS_ANYWHERE)==KERN_SUCCESS,"reserve module range");
+ mach_vm_address_t base=alloc_module_va(m->size);
  remap_at(m,base,x0,z0,FALSE,VM_PROT_READ|VM_PROT_EXECUTE);
  remap_at(m,base+z0,w,zw,TRUE,VM_PROT_READ|VM_PROT_WRITE);
  remap_at(m,base+m->patch_off,x1,z1,FALSE,VM_PROT_READ|VM_PROT_EXECUTE);
@@ -209,8 +255,8 @@ static void map_module(Module *m,const char *dir) {
  /* The main module gets one private, writable page after its rewritten image. The
     real-time frame-step patch reads its two floats from this page via ADRP. */
  m->size=page_up(m->file_size)+(!strcmp(m->name,"main")?0x4000:0);
- m->base=mmap(NULL,m->size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
- need(m->base!=MAP_FAILED,"map module");need(fread(m->base,1,m->file_size,f)==m->file_size,"read image");fclose(f);
+ m->base=(uint8_t *)(uintptr_t)alloc_module_va(m->size);
+ need(m->base!=NULL,"map module");need(fread(m->base,1,m->file_size,f)==m->file_size,"read image");fclose(f);
  unsigned char digest[32];CC_SHA256(m->base,(CC_LONG)m->file_size,digest);char hex[65];
  for(unsigned i=0;i<32;i++)snprintf(hex+i*2,3,"%02x",digest[i]);
  need(!strcmp(hex,m->digest),"image SHA256 differs from verified rewrite");
@@ -233,6 +279,51 @@ static void export_ios_text(const char *rewritten,const char *out) {
   printf("%s text_bytes=%zu patched_words=%u\n",m->name,n,diff);}
 }
 #endif
+/* Host/HLE relocation slots recorded at load time so cold-boot save-state loads can
+   restore exact live host pointers even across ASLR slide changes or device reboots. */
+typedef struct { uint64_t *slot; uint64_t val; } host_reloc_t;
+static host_reloc_t *g_host_relocs;
+static size_t g_nhost_reloc, g_cap_host_reloc;
+static int is_guest_module_addr(uintptr_t a) {
+ for (unsigned i = 0; i < NM; i++) {
+  if (modules[i].base && a >= (uintptr_t)modules[i].base && a < (uintptr_t)modules[i].base + modules[i].size) return 1;
+ }
+ return 0;
+}
+static void record_host_reloc(uint64_t *slot, uint64_t val) {
+ if (!val || is_guest_module_addr((uintptr_t)val)) return;
+ if (g_nhost_reloc == g_cap_host_reloc) {
+  size_t nc = g_cap_host_reloc ? g_cap_host_reloc * 2 : 512;
+  g_host_relocs = realloc(g_host_relocs, nc * sizeof *g_host_relocs);
+  need(g_host_relocs != NULL, "host_reloc realloc");
+  g_cap_host_reloc = nc;
+ }
+ g_host_relocs[g_nhost_reloc++] = (host_reloc_t){ slot, val };
+}
+void loader_reapply_host_relocs(void) {
+ for (size_t i = 0; i < g_nhost_reloc; i++) {
+  uint64_t *slot = g_host_relocs[i].slot;
+  uint64_t val = g_host_relocs[i].val;
+  if (*slot == val) continue;
+  /* Respect RELRO read-only pages if a slot ever needs updating on an already-sealed page. */
+  uintptr_t pg = ((uintptr_t)slot) & ~(uintptr_t)0x3fff;
+  int made_rw = 0;
+  pthread_mutex_lock(&module_permission_lock);
+  for (unsigned m = 0; m < NM; m++) {
+   if (modules[m].base && (uintptr_t)slot >= (uintptr_t)modules[m].base && (uintptr_t)slot < (uintptr_t)modules[m].base + modules[m].key_off) {
+    uint64_t off = (uint64_t)((uintptr_t)slot - (uintptr_t)modules[m].base) & ~0x3fffULL;
+    unsigned comb = 0; for (unsigned p = 0; p < 4; p++) comb |= module_page_permission(m, off + p * 4096);
+    if (!(comb & 2)) {
+     if (mprotect((void *)pg, 0x4000, PROT_READ | PROT_WRITE) == 0) made_rw = 1;
+    }
+    break;
+   }
+  }
+  *slot = val;
+  if (made_rw) mprotect((void *)pg, 0x4000, PROT_READ);
+  pthread_mutex_unlock(&module_permission_lock);
+ }
+}
 static void relocate(Module *m) {
  for(unsigned i=0;i<m->nreloc;i++) {
   const Reloc *r=&m->relocs[i];
@@ -249,6 +340,7 @@ static void relocate(Module *m) {
    if(!p)m->weak++;
    if(p&&!s->defined)m->cross++;
    v=(uintptr_t)p+(r->kind==1026?0:r->addend);m->symbolic++;
+   record_host_reloc((uint64_t *)(m->base+r->where),(uint64_t)v);
   }
   memcpy(m->base+r->where,&v,8);
  }
@@ -293,27 +385,174 @@ static void check_permissions(Module *m) {
   need(info.protection==expected,"module permission mismatch");a+=size;
  }
 }
-typedef struct {void *tls,*tlr,*dummy,*signal_stack;} ThreadEnvironment;
+/* Fixed-address 16 MiB guest TLS/TLR + UserExc arena (0x7250000000) so save states capture and
+   restore every thread's TLS, TLR, ThreadObj, and UserExc context at identical VAs across cold boots. */
+#define TLS_SIZE 8192u
+#define TLR_SIZE 0x200u
+#define THREAD_OBJ_SIZE 0x400u
+#define TLS_SLOT_STRIDE 0x4000u   /* 16 KiB per slot: +0x0000 TLS (8 KiB), +0x2000 TLR + ThreadObj (0x600) */
+#define TLS_MAX_SLOTS 1024u       /* 16 MiB total VA; slot 0 is reserved for UserExc (GetInfo id 20) */
+#define TLS_ARENA_SIZE ((size_t)TLS_MAX_SLOTS * TLS_SLOT_STRIDE)
+
+static pthread_mutex_t g_tls_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t *g_tls_arena;
+static uint8_t g_tls_used[TLS_MAX_SLOTS];
+static uint32_t g_tls_hw = 1;     /* slot 0 reserved for UserExc */
+
+static void tls_arena_ensure_locked(void) {
+ if (g_tls_arena) return;
+ static const uintptr_t hints[] = { 0x7250000000ULL, 0x7350000000ULL, 0x162000000ULL };
+ uint8_t *got = MAP_FAILED;
+ for (size_t i = 0; i < sizeof(hints) / sizeof(hints[0]); i++) {
+  vm_address_t req = (vm_address_t)hints[i];
+  if (vm_allocate(mach_task_self(), &req, TLS_ARENA_SIZE, VM_FLAGS_FIXED) == KERN_SUCCESS) {
+   got = (uint8_t *)req;
+   break;
+  }
+ }
+ if (got == MAP_FAILED) got = mmap(NULL, TLS_ARENA_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+ need(got != MAP_FAILED, "guest TLS arena mmap failed");
+ g_tls_arena = got;
+ g_tls_used[0] = 1;
+ g_tls_hw = 1;
+ fprintf(stderr, "[totk] guest TLS arena %p +%#zx\n", g_tls_arena, TLS_ARENA_SIZE);
+}
+
+void *dm_tls_user_exc_addr(void) {
+ pthread_mutex_lock(&g_tls_mu);
+ tls_arena_ensure_locked();
+ void *p = g_tls_arena;
+ pthread_mutex_unlock(&g_tls_mu);
+ return p;
+}
+
+uintptr_t dm_tls_arena_base(void) {
+ pthread_mutex_lock(&g_tls_mu);
+ tls_arena_ensure_locked();
+ uintptr_t b = (uintptr_t)g_tls_arena;
+ pthread_mutex_unlock(&g_tls_mu);
+ return b;
+}
+
+void dm_tls_arena_range(uintptr_t *base, size_t *committed_bytes) {
+ pthread_mutex_lock(&g_tls_mu);
+ if (g_tls_arena) {
+  if (base) *base = (uintptr_t)g_tls_arena;
+  if (committed_bytes) *committed_bytes = (size_t)g_tls_hw * TLS_SLOT_STRIDE;
+ } else {
+  if (base) *base = 0;
+  if (committed_bytes) *committed_bytes = 0;
+ }
+ pthread_mutex_unlock(&g_tls_mu);
+}
+
+static uintptr_t tls_slot_for_addr_locked(uintptr_t addr) {
+ if (!g_tls_arena || addr < (uintptr_t)g_tls_arena) return 0;
+ uintptr_t off = addr - (uintptr_t)g_tls_arena;
+ if (off >= TLS_ARENA_SIZE) return 0;
+ uintptr_t idx = off / TLS_SLOT_STRIDE;
+ return (idx >= 1 && idx < TLS_MAX_SLOTS) ? idx : 0;
+}
+
+void dm_tls_ss_reconcile(const uintptr_t *tls_addrs, const uintptr_t *tlr_addrs, int count) {
+ pthread_mutex_lock(&g_tls_mu);
+ tls_arena_ensure_locked();
+ memset(g_tls_used + 1, 0, TLS_MAX_SLOTS - 1);
+ uint32_t hw = 1;
+ for (int i = 0; i < count; i++) {
+  uintptr_t idx = tls_slot_for_addr_locked(tls_addrs ? tls_addrs[i] : 0);
+  if (!idx) idx = tls_slot_for_addr_locked(tlr_addrs ? tlr_addrs[i] : 0);
+  if (idx) {
+   g_tls_used[idx] = 1;
+   if ((uint32_t)(idx + 1) > hw) hw = (uint32_t)(idx + 1);
+  }
+ }
+ if (hw > g_tls_hw) g_tls_hw = hw;
+ pthread_mutex_unlock(&g_tls_mu);
+}
+
+typedef struct {void *tls,*tlr,*signal_stack; uintptr_t tls_slot;} ThreadEnvironment;
 static pthread_key_t environment_key;
 #define SIGNAL_STACK_SIZE (256u<<10)
 static void environment_destroy(void *p) {
  ThreadEnvironment *e=p;if(!e)return;
  if(e->signal_stack){stack_t off={.ss_flags=SS_DISABLE};sigaltstack(&off,NULL);free(e->signal_stack);}
- free(e->dummy);free(e->tlr);free(e->tls);free(e);
+ if(e->tls_slot>=1&&e->tls_slot<TLS_MAX_SLOTS){
+  pthread_mutex_lock(&g_tls_mu);
+  g_tls_used[e->tls_slot]=0;
+  pthread_mutex_unlock(&g_tls_mu);
+ }
+ free(e);
 }
+
+void dm_tls_ss_adopt_current(uintptr_t tls_addr, uintptr_t tlr_addr) {
+ pthread_mutex_lock(&g_tls_mu);
+ uintptr_t idx = tls_slot_for_addr_locked(tls_addr);
+ if (!idx) idx = tls_slot_for_addr_locked(tlr_addr);
+ if (idx) {
+  g_tls_used[idx] = 1;
+  if ((uint32_t)(idx + 1) > g_tls_hw) g_tls_hw = (uint32_t)(idx + 1);
+ }
+ pthread_mutex_unlock(&g_tls_mu);
+ ThreadEnvironment *e = environment_key ? pthread_getspecific(environment_key) : NULL;
+ if (e) {
+  e->tls_slot = idx;
+  e->tls = idx ? (g_tls_arena + idx * TLS_SLOT_STRIDE) : (void *)tls_addr;
+  e->tlr = idx ? (g_tls_arena + idx * TLS_SLOT_STRIDE + TLS_SIZE) : (void *)tlr_addr;
+ }
+}
+
+void dm_tls_ss_disown_current(void) {
+ ThreadEnvironment *e = environment_key ? pthread_getspecific(environment_key) : NULL;
+ if (e) e->tls_slot = 0;
+}
+
+void runtime_thread_init_bare(void) {
+ ThreadEnvironment *e = environment_key ? pthread_getspecific(environment_key) : NULL;
+ if (!e) {
+  e = calloc(1, sizeof(*e)); need(e != NULL, "thread environment");
+  e->signal_stack = malloc(SIGNAL_STACK_SIZE); need(e->signal_stack != NULL, "signal stack allocation");
+  stack_t ss = {.ss_sp = e->signal_stack, .ss_size = SIGNAL_STACK_SIZE, .ss_flags = 0};
+  need(sigaltstack(&ss, NULL) == 0, "install signal stack");
+  need(pthread_setspecific(environment_key, e) == 0, "thread ownership");
+ }
+ e->tls_slot = 0;
+ need(pthread_setspecific(runtime_keys[0], NULL) == 0 && pthread_setspecific(runtime_keys[3], (void *)runtime_gate) == 0, "thread bare slots");
+}
+
 void runtime_thread_init(void) {
- need(!pthread_getspecific(environment_key),"duplicate guest thread environment");
- ThreadEnvironment *e=calloc(1,sizeof(*e));need(e!=NULL,"thread environment");
- e->tls=calloc(1,8192);e->tlr=calloc(1,0x200);e->dummy=calloc(1,0x400);
- need(e->tls&&e->tlr&&e->dummy,"thread environment allocation");
- /* Faults and emulated instructions are handled off the guest stack, which can be as small as 4 KiB. */
- e->signal_stack=malloc(SIGNAL_STACK_SIZE);need(e->signal_stack!=NULL,"signal stack allocation");
- stack_t ss={.ss_sp=e->signal_stack,.ss_size=SIGNAL_STACK_SIZE,.ss_flags=0};need(sigaltstack(&ss,NULL)==0,"install signal stack");memcpy((uint8_t *)e->tlr+0x1f8,&e->dummy,8);
- need(pthread_setspecific(environment_key,e)==0&&pthread_setspecific(runtime_keys[0],NULL)==0,"thread ownership");
- need(pthread_setspecific(runtime_keys[1],e->tls)==0&&pthread_setspecific(runtime_keys[2],e->tlr)==0&&pthread_setspecific(runtime_keys[3],(void *)runtime_gate)==0,"thread slots");
- uintptr_t tp;__asm__ volatile("mrs %0,tpidrro_el0":"=r"(tp));
- need((tp&7)==0,"unaligned raw Darwin TSD incompatible with patches");
- for(unsigned i=0;i<4;i++){void *raw;memcpy(&raw,(void *)(tp+runtime_keys[i]*8),8);need(raw==pthread_getspecific(runtime_keys[i]),"Darwin TSD layout");}
+ ThreadEnvironment *e = pthread_getspecific(environment_key);
+ if (!e) {
+  e = calloc(1, sizeof(*e)); need(e != NULL, "thread environment");
+  /* Faults and emulated instructions are handled off the guest stack, which can be as small as 4 KiB. */
+  e->signal_stack = malloc(SIGNAL_STACK_SIZE); need(e->signal_stack != NULL, "signal stack allocation");
+  stack_t ss = {.ss_sp = e->signal_stack, .ss_size = SIGNAL_STACK_SIZE, .ss_flags = 0};
+  need(sigaltstack(&ss, NULL) == 0, "install signal stack");
+  need(pthread_setspecific(environment_key, e) == 0, "thread ownership");
+ }
+ pthread_mutex_lock(&g_tls_mu);
+ tls_arena_ensure_locked();
+ if (e->tls_slot >= 1 && e->tls_slot < TLS_MAX_SLOTS) g_tls_used[e->tls_slot] = 0;
+ uintptr_t idx = 0;
+ for (uint32_t i = 1; i < TLS_MAX_SLOTS; i++) {
+  if (!g_tls_used[i]) { g_tls_used[i] = 1; idx = i; break; }
+ }
+ need(idx != 0, "guest TLS arena exhausted");
+ if ((uint32_t)(idx + 1) > g_tls_hw) g_tls_hw = (uint32_t)(idx + 1);
+ uint8_t *slot_base = g_tls_arena + idx * TLS_SLOT_STRIDE;
+ pthread_mutex_unlock(&g_tls_mu);
+ e->tls_slot = idx;
+ e->tls = slot_base;
+ e->tlr = slot_base + TLS_SIZE;
+ memset(e->tls, 0, TLS_SIZE);
+ memset(e->tlr, 0, TLR_SIZE + THREAD_OBJ_SIZE);
+ void *dummy = (uint8_t *)e->tlr + TLR_SIZE;
+ memcpy((uint8_t *)e->tlr + 0x1f8, &dummy, 8);
+ need(pthread_setspecific(runtime_keys[0], NULL) == 0, "thread x18 slot");
+ need(pthread_setspecific(runtime_keys[1], e->tls) == 0 && pthread_setspecific(runtime_keys[2], e->tlr) == 0 && pthread_setspecific(runtime_keys[3], (void *)runtime_gate) == 0, "thread slots");
+ uintptr_t tp; __asm__ volatile("mrs %0,tpidrro_el0":"=r"(tp));
+ need((tp & 7) == 0, "unaligned raw Darwin TSD incompatible with patches");
+ for (unsigned i = 0; i < 4; i++) { void *raw; memcpy(&raw, (void *)(tp + runtime_keys[i] * 8), 8); need(raw == pthread_getspecific(runtime_keys[i]), "Darwin TSD layout"); }
 }
 static void thread_cleanup(void) {
  ThreadEnvironment *e=pthread_getspecific(environment_key);pthread_setspecific(environment_key,NULL);
@@ -323,9 +562,9 @@ int runtime_thread_env_buffers(void **tls_out,size_t *tls_len_out,void **tlr_out
  ThreadEnvironment *e=environment_key?pthread_getspecific(environment_key):NULL;
  if(!e)return 0;
  if(tls_out)*tls_out=e->tls;
- if(tls_len_out)*tls_len_out=e->tls?8192:0;
+ if(tls_len_out)*tls_len_out=e->tls?TLS_SIZE:0;
  if(tlr_out)*tlr_out=e->tlr;
- if(tlr_len_out)*tlr_len_out=e->tlr?0x200:0;
+ if(tlr_len_out)*tlr_len_out=e->tlr?TLR_SIZE:0;
  return 1;
 }
 uint64_t runtime_now_ns(void) {mach_timebase_info_data_t tb;mach_timebase_info(&tb);return (uint64_t)((__uint128_t)mach_absolute_time()*tb.numer/tb.denom);}
@@ -465,7 +704,8 @@ void runtime_startup_checkpoint(uintptr_t caller) {
  printf("{\"status\":\"pass\",\"phase\":4,\"original_nnMain_return_pc\":\"0x%x\",\"scope\":\"all DT_INIT constructor loops completed; original nnMain prefix executed; stops at focus setup\"}\n", GAME_ADDR(0xe995c4));fflush(stdout);_exit(0);
 }
 static void module_finis(void) { runtime_fail("guest exited: module finalizers not yet implemented"); }
-static void boot(void) {
+static void boot_on_guest_stack(void *unused) {
+ (void)unused;
  fprintf(stderr,"[totk] game version %s\n", TOTK_GAME_VERSION);
  dm_ss_init(NULL,"0100F2C0115B6000","The Legend of Zelda: Tears of the Kingdom");
  runtime_boot_status(TOTK_UI("启动游戏运行环境","Starting the game runtime"),TOTK_UI("连接游戏代码与 macOS 系统服务","Connecting the game code to macOS system services"));
@@ -473,6 +713,14 @@ static void boot(void) {
  fprintf(stderr,"[totk] ENTER original nn::init::Start sdk+0xfa060\n");
  ((void(*)(uint64_t,uint64_t,void(*)(void),void(*)(void),void(*)(void)))required("_ZN2nn4init5StartEmmPFvvES2_S2_"))(main_handle,0,loader_ready,module_inits,module_finis);
  runtime_fail("SDK Start unexpectedly returned");
+}
+static void boot(void) {
+ /* Run the guest main thread on a fixed-address 8 MiB stack (0x7240000000) while host HLE calls
+    switch back onto this 8 MiB host pthread stack, so save states capture & restore both cleanly. */
+ volatile char marker=0;
+ uintptr_t hle_top=((uintptr_t)&marker-1024)&~(uintptr_t)15;
+ runtime_hle_stack_set(hle_top);
+ dm_stack_call(dm_svc_main_stack_top(),boot_on_guest_stack,NULL);
 }
 /* Host aborts (e.g. Metal validation assertions) print the host call stack before the process ends. */
 #include <execinfo.h>

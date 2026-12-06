@@ -2022,6 +2022,7 @@ int mtl_wait(uint64_t fence, uint64_t timeout_ns) {
     uint64_t ns = (uint64_t)dl.tv_nsec + (timeout_ns > 3600000000000ull ? 3600000000000ull : timeout_ns);
     dl.tv_sec += ns / 1000000000ull; dl.tv_nsec = ns % 1000000000ull;
     pthread_mutex_lock(&g_mu);
+    if (fence > g_fence) { pthread_mutex_unlock(&g_mu); return 1; }
     int r = 0;
     while (g_done < fence) if ((r = pthread_cond_timedwait(&g_cv, &g_mu, &dl))) break;
     int ok = g_done >= fence;
@@ -12186,6 +12187,7 @@ uint64_t mtl_present(const tex_t *t,double period,const int crop[4]) {
 // Do not wait indefinitely in display-link mode: see the note at STALL_NS. Only frames "not yet taken by the display link" are dropped; the one already on its way to the screen is waited for until handed to the GPU (same dropping as when entering the background)
 void mtl_present_wait(uint64_t tk) {
     pthread_mutex_lock(&g_pq_mu);
+    if (tk > g_pq_in) { pthread_mutex_unlock(&g_pq_mu); return; }
     while (g_pq_done < tk && !atomic_load(&g_present_discard)) {
         if (!g_link_owns_layer) { pthread_cond_wait(&g_pq_cv, &g_pq_mu); continue; }
         if (g_pq_read >= tk) { pthread_cond_wait(&g_pq_cv, &g_pq_mu); continue; }   // 这张已被节拍取走、正在上屏：等它交给 GPU（GPU 完成回调会叫醒） | This one has already been taken by the display link and is being presented: wait for it to be handed to the GPU (the GPU completion callback will wake us)
@@ -13688,4 +13690,413 @@ void own_ss_enum_live_textures(void (*cb)(id<MTLTexture> tex, void *ctx), void *
     }
     CFRelease(seen);
     pthread_mutex_unlock(&g_smu);
+}
+
+typedef struct {
+    id<MTLTexture> tex;
+    uint64_t serial;
+    uint8_t stor_key[64];
+    uint32_t stor_key_len;
+    uint8_t is_pkg;
+    uint64_t pkg_lo;
+    uint64_t pkg_hi;
+} ss_mtl_tex_info_t;
+
+void own_ss_enum_live_textures_ex(void (*cb)(const ss_mtl_tex_info_t *info, void *ctx), void *ctx) {
+    if (!cb) return;
+    pthread_mutex_lock(&g_smu);
+    CFMutableSetRef seen = CFSetCreateMutable(NULL, 0, NULL);
+    /* Pass 1: storage-shared GPU textures in g_by_storage */
+    for (uint32_t i = 0; i < g_by_storage.cap; i++) {
+        stor_ent *e = (stor_ent *)g_by_storage.vals[i];
+        if (!e || !e->tex) continue;
+        if (CFSetContainsValue(seen, e->tex)) continue;
+        CFSetAddValue(seen, e->tex);
+        ss_mtl_tex_info_t info = {0};
+        info.tex = (__bridge id<MTLTexture>)e->tex;
+        info.serial = e->nser > 0 ? e->ser[0] : 0;
+        info.stor_key_len = (uint32_t)sizeof(stor_key);
+        memcpy(info.stor_key, &e->k, sizeof(stor_key));
+        cb(&info, ctx);
+    }
+    /* Pass 2: serial-keyed textures & GPU-owned NvPkg textures in g_by_serial */
+    for (uint32_t i = 0; i < g_by_serial.cap; i++) {
+        void *v = g_by_serial.vals[i];
+        if (!v) continue;
+        uint64_t ser = 0;
+        memcpy(&ser, g_by_serial.keys + (size_t)i * g_by_serial.klen, 8);
+        id obj = (__bridge id)v;
+        if ([obj conformsToProtocol:@protocol(MTLTexture)]) {
+            id<MTLTexture> tex = (id<MTLTexture>)obj;
+            if (tex.parentTexture) continue;
+            const void *ptr = (__bridge const void *)tex;
+            if (CFSetContainsValue(seen, ptr)) continue;
+            CFSetAddValue(seen, ptr);
+            ss_mtl_tex_info_t info = {0};
+            info.tex = tex;
+            info.serial = ser;
+            cb(&info, ctx);
+        } else if ([obj isKindOfClass:[NvPkg class]]) {
+            NvPkg *pkg = (NvPkg *)obj;
+            if (!pkg->owned || !pkg->tex) continue;
+            id<MTLTexture> tex = pkg->tex;
+            if (tex.parentTexture) continue;
+            const void *ptr = (__bridge const void *)tex;
+            if (CFSetContainsValue(seen, ptr)) continue;
+            CFSetAddValue(seen, ptr);
+            ss_mtl_tex_info_t info = {0};
+            info.tex = tex;
+            info.serial = ser;
+            info.is_pkg = 1;
+            info.pkg_lo = (uint64_t)pkg->lo;
+            info.pkg_hi = (uint64_t)pkg->hi;
+            cb(&info, ctx);
+        }
+    }
+    CFRelease(seen);
+    pthread_mutex_unlock(&g_smu);
+}
+
+id<MTLTexture> mtl_ss_ensure_vram_tex(const uint8_t *skey, uint32_t skey_len, uint64_t serial,
+                                      uint8_t is_pkg, uint64_t pkg_lo, uint64_t pkg_hi,
+                                      NSUInteger tex_type, NSUInteger pixel_fmt,
+                                      NSUInteger width, NSUInteger height, NSUInteger depth,
+                                      NSUInteger mip_count, NSUInteger array_len,
+                                      NSUInteger sample_count, NSUInteger usage) {
+    if (!g_dev) mtl_init();
+    if (!g_dev) return nil;
+
+    /* Preserve external swapchain textures (serial >= 1<<62) across loads */
+    if (serial >= (1ull << 62)) {
+        id existing = serial_get(serial);
+        if (existing && [existing conformsToProtocol:@protocol(MTLTexture)]) {
+            return (id<MTLTexture>)existing;
+        }
+    }
+
+    if (skey && skey_len == sizeof(stor_key)) {
+        pthread_mutex_lock(&g_smu);
+        stor_ent *e = nvn_hm_get(&g_by_storage, skey);
+        id<MTLTexture> existing = (e && e->tex) ? (__bridge id<MTLTexture>)e->tex : nil;
+        pthread_mutex_unlock(&g_smu);
+        if (existing) return existing;
+    }
+
+    MTLTextureDescriptor *d = [MTLTextureDescriptor new];
+    d.textureType = (MTLTextureType)tex_type;
+    d.pixelFormat = (MTLPixelFormat)pixel_fmt;
+    d.width = width ? width : 1;
+    d.height = height ? height : 1;
+    d.depth = depth ? depth : 1;
+    d.mipmapLevelCount = mip_count ? mip_count : 1;
+    d.arrayLength = array_len ? array_len : 1;
+    d.sampleCount = sample_count ? sample_count : 1;
+    d.storageMode = MTLStorageModePrivate;
+    d.usage = (MTLTextureUsage)usage;
+    id<MTLTexture> mt = [g_dev newTextureWithDescriptor:d];
+    if (!mt) return nil;
+    res_add(mt);
+
+    if (skey && skey_len == sizeof(stor_key)) {
+        pthread_mutex_lock(&g_smu);
+        if (!nvn_hm_get(&g_by_storage, skey)) {
+            stor_ent *e = calloc(1, sizeof *e);
+            if (e) {
+                memcpy(&e->k, skey, sizeof(stor_key));
+                e->tex = (void *)CFBridgingRetain(mt);
+                e->idle_fence = g_fence;
+                nvn_hm_put(&g_by_storage, &e->k, e);
+                uint64_t ok = obj_key(mt);
+                nvn_hm_put(&g_stor_of_obj, &ok, e);
+                g_stor_entries++;
+            }
+        }
+        pthread_mutex_unlock(&g_smu);
+        if (serial && serial < (1ull << 62)) serial_put(serial, mt);
+    } else if (serial && serial < (1ull << 62)) {
+        if (is_pkg) {
+            NvPkg *pk = [NvPkg new];
+            pk->tex = mt;
+            pk->owned = 1;
+            pk->lo = (uintptr_t)pkg_lo;
+            pk->hi = (uintptr_t)pkg_hi;
+            pk->seen = nvn_dirty_now();
+            serial_put(serial, pk);
+        } else {
+            serial_put(serial, mt);
+        }
+    }
+    return mt;
+}
+
+typedef struct { uint64_t *v; uint32_t n, cap; } ss_u64_vec_t;
+static void ss_serial_walk_node(const totk_serial_node *node, int level, uint64_t prefix, ss_u64_vec_t *out) {
+    if (!node) return;
+    if (level == 1) {
+        for (unsigned i = 0; i < 256; i++) {
+            const uint64_t *bits = (const uint64_t *)node->child[i];
+            if (!bits) continue;
+            uint64_t base = ((prefix << 8) | i) << TOTK_SERIAL_PAGE_BITS;
+            for (unsigned w = 0; w < TOTK_SERIAL_WORDS; w++) {
+                uint64_t word = bits[w];
+                while (word) {
+                    unsigned b = (unsigned)__builtin_ctzll(word);
+                    uint64_t ser = base | ((uint64_t)w << 6) | b;
+                    if (out->n == out->cap) {
+                        out->cap = out->cap ? out->cap * 2 : 256;
+                        out->v = realloc(out->v, (size_t)out->cap * sizeof(uint64_t));
+                    }
+                    if (out->v) out->v[out->n++] = ser;
+                    word &= word - 1;
+                }
+            }
+        }
+        return;
+    }
+    for (unsigned i = 0; i < 256; i++) {
+        if (node->child[i]) ss_serial_walk_node((const totk_serial_node *)node->child[i], level - 1, (prefix << 8) | i, out);
+    }
+}
+
+#define MTL_SS_REG_MAGIC 0x544D544Cu /* "MTLT" */
+#define MTL_SS_REG_VER   1u
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    int32_t  tpool_n;
+    uint32_t n_pools;
+    uint32_t n_treg;
+    uint32_t n_sreg;
+    uint32_t n_gpu_owned;
+    uint32_t n_dead_serial;
+} mtl_ss_reg_hdr_t;
+typedef struct { uint64_t mem, size; } mtl_ss_pool_rec_t;
+typedef struct { int32_t id; uint8_t has_v; uint8_t pad[3]; tex_t t; view_t v; } mtl_ss_treg_rec_t;
+typedef struct { int32_t id; samp_par p; } mtl_ss_sreg_rec_t;
+
+void *mtl_ss_save_registries(size_t *out_len) {
+    if (out_len) *out_len = 0;
+
+    /* 1. Pools */
+    pthread_mutex_lock(&g_mu);
+    uint32_t n_pools = (uint32_t)g_pools.n;
+    mtl_ss_pool_rec_t *pools = n_pools ? malloc(n_pools * sizeof *pools) : NULL;
+    for (uint32_t i = 0; i < n_pools && pools; i++) {
+        pools[i].mem = (uint64_t)(uintptr_t)g_pools.e[i].key;
+        pools[i].size = (uint64_t)(g_pools.e[i].hi - g_pools.e[i].lo);
+    }
+    pthread_mutex_unlock(&g_mu);
+
+    /* 2. Texture & Sampler descriptor registries */
+    registry_lock();
+    int tpool_n = g_tpool_n;
+    uint32_t n_treg = 0;
+    for (int i = 0; i < g_ntreg; i++) if (g_treg[i].ok) n_treg++;
+    mtl_ss_treg_rec_t *tregs = n_treg ? calloc(n_treg, sizeof *tregs) : NULL;
+    uint32_t ti = 0;
+    for (int i = 0; i < g_ntreg && tregs; i++) {
+        if (!g_treg[i].ok) continue;
+        tregs[ti].id = i;
+        tregs[ti].has_v = g_treg[i].has_v ? 1 : 0;
+        tregs[ti].t = g_treg[i].t;
+        tregs[ti].v = g_treg[i].v;
+        ti++;
+    }
+    uint32_t n_sreg = 0;
+    for (int i = 0; i < g_nsreg; i++) if (g_sreg_ok[i]) n_sreg++;
+    mtl_ss_sreg_rec_t *sregs = n_sreg ? calloc(n_sreg, sizeof *sregs) : NULL;
+    uint32_t si = 0;
+    for (int i = 0; i < g_nsreg && sregs; i++) {
+        if (!g_sreg_ok[i]) continue;
+        sregs[si].id = i;
+        sregs[si].p = g_sreg[i];
+        si++;
+    }
+    registry_unlock();
+
+    /* 3. g_gpu_owned & g_dead_serial sets */
+    ss_u64_vec_t owned = {0}, dead = {0};
+    pthread_mutex_lock(&g_smu);
+    ss_serial_walk_node(g_gpu_owned.root, 6, 0, &owned);
+    ss_serial_walk_node(g_dead_serial.root, 6, 0, &dead);
+    pthread_mutex_unlock(&g_smu);
+
+    size_t total = sizeof(mtl_ss_reg_hdr_t)
+                 + (size_t)n_pools * sizeof(mtl_ss_pool_rec_t)
+                 + (size_t)n_treg * sizeof(mtl_ss_treg_rec_t)
+                 + (size_t)n_sreg * sizeof(mtl_ss_sreg_rec_t)
+                 + (size_t)owned.n * sizeof(uint64_t)
+                 + (size_t)dead.n * sizeof(uint64_t);
+    uint8_t *buf = malloc(total);
+    if (!buf) {
+        free(pools); free(tregs); free(sregs); free(owned.v); free(dead.v);
+        return NULL;
+    }
+
+    mtl_ss_reg_hdr_t hdr = {
+        .magic = MTL_SS_REG_MAGIC,
+        .version = MTL_SS_REG_VER,
+        .tpool_n = tpool_n,
+        .n_pools = n_pools,
+        .n_treg = n_treg,
+        .n_sreg = n_sreg,
+        .n_gpu_owned = owned.n,
+        .n_dead_serial = dead.n,
+    };
+    uint8_t *p = buf;
+    memcpy(p, &hdr, sizeof hdr); p += sizeof hdr;
+    if (n_pools && pools) { memcpy(p, pools, n_pools * sizeof *pools); p += n_pools * sizeof *pools; }
+    if (n_treg && tregs) { memcpy(p, tregs, n_treg * sizeof *tregs); p += n_treg * sizeof *tregs; }
+    if (n_sreg && sregs) { memcpy(p, sregs, n_sreg * sizeof *sregs); p += n_sreg * sizeof *sregs; }
+    if (owned.n && owned.v) { memcpy(p, owned.v, owned.n * sizeof(uint64_t)); p += owned.n * sizeof(uint64_t); }
+    if (dead.n && dead.v) { memcpy(p, dead.v, dead.n * sizeof(uint64_t)); p += dead.n * sizeof(uint64_t); }
+
+    free(pools); free(tregs); free(sregs); free(owned.v); free(dead.v);
+    if (out_len) *out_len = (size_t)(p - buf);
+    return buf;
+}
+
+int mtl_ss_restore_registries(const void *buf, size_t len, int is_cold_boot) {
+    (void)is_cold_boot;
+    if (!buf || len < sizeof(mtl_ss_reg_hdr_t)) return 0;
+    mtl_ss_reg_hdr_t hdr;
+    memcpy(&hdr, buf, sizeof hdr);
+    if (hdr.magic != MTL_SS_REG_MAGIC || hdr.version != MTL_SS_REG_VER) return 0;
+
+    size_t need = sizeof(mtl_ss_reg_hdr_t)
+                + (size_t)hdr.n_pools * sizeof(mtl_ss_pool_rec_t)
+                + (size_t)hdr.n_treg * sizeof(mtl_ss_treg_rec_t)
+                + (size_t)hdr.n_sreg * sizeof(mtl_ss_sreg_rec_t)
+                + (size_t)hdr.n_gpu_owned * sizeof(uint64_t)
+                + (size_t)hdr.n_dead_serial * sizeof(uint64_t);
+    if (len < need) return 0;
+
+    const uint8_t *p = (const uint8_t *)buf + sizeof(mtl_ss_reg_hdr_t);
+    const mtl_ss_pool_rec_t *saved_pools = (const mtl_ss_pool_rec_t *)p;
+    p += (size_t)hdr.n_pools * sizeof(mtl_ss_pool_rec_t);
+    const mtl_ss_treg_rec_t *saved_tregs = (const mtl_ss_treg_rec_t *)p;
+    p += (size_t)hdr.n_treg * sizeof(mtl_ss_treg_rec_t);
+    const mtl_ss_sreg_rec_t *saved_sregs = (const mtl_ss_sreg_rec_t *)p;
+    p += (size_t)hdr.n_sreg * sizeof(mtl_ss_sreg_rec_t);
+    const uint64_t *saved_owned = (const uint64_t *)p;
+    p += (size_t)hdr.n_gpu_owned * sizeof(uint64_t);
+    const uint64_t *saved_dead = (const uint64_t *)p;
+    p += (size_t)hdr.n_dead_serial * sizeof(uint64_t);
+
+    /* 1. Reconcile g_pools & nvn_dirty ranges */
+    pthread_mutex_lock(&g_mu);
+    uint32_t cur_n = (uint32_t)g_pools.n;
+    mtl_ss_pool_rec_t *cur_pools = cur_n ? malloc(cur_n * sizeof *cur_pools) : NULL;
+    for (uint32_t i = 0; i < cur_n && cur_pools; i++) {
+        cur_pools[i].mem = (uint64_t)(uintptr_t)g_pools.e[i].key;
+        cur_pools[i].size = (uint64_t)(g_pools.e[i].hi - g_pools.e[i].lo);
+    }
+    pthread_mutex_unlock(&g_mu);
+
+    for (uint32_t i = 0; i < cur_n && cur_pools; i++) {
+        int keep = 0;
+        for (uint32_t j = 0; j < hdr.n_pools; j++) {
+            if (saved_pools[j].mem == cur_pools[i].mem && saved_pools[j].size == cur_pools[i].size) {
+                keep = 1; break;
+            }
+        }
+        if (!keep) {
+            const void *mem = (const void *)(uintptr_t)cur_pools[i].mem;
+            nvn_dirty_remove_range(mem);
+            mtl_pool_del(mem);
+        }
+    }
+    for (uint32_t j = 0; j < hdr.n_pools; j++) {
+        int have = 0;
+        for (uint32_t i = 0; i < cur_n && cur_pools; i++) {
+            if (cur_pools[i].mem == saved_pools[j].mem && cur_pools[i].size == saved_pools[j].size) {
+                have = 1; break;
+            }
+        }
+        if (!have && saved_pools[j].mem && saved_pools[j].size) {
+            const void *mem = (const void *)(uintptr_t)saved_pools[j].mem;
+            mtl_pool_add(mem, saved_pools[j].size);
+            nvn_dirty_add_range(mem, saved_pools[j].size);
+        }
+    }
+    free(cur_pools);
+
+    /* 2. Clear & replay g_treg and g_sreg */
+    mtl_set_tex_pool_n(hdr.tpool_n);
+    registry_lock();
+    for (int i = 0; i < g_ntreg; i++) {
+        if (g_treg[i].view) treg_clear_view_locked(i);
+        g_treg[i].ok = 0;
+        g_treg[i].has_v = 0;
+        if (i < (1 << 20)) atomic_store_explicit(&g_tser[i], 0, memory_order_release);
+    }
+    for (int i = 0; i < g_nsreg; i++) {
+        if (g_sview[i]) { CFRelease(g_sview[i]); g_sview[i] = NULL; g_srid[i] = 0; }
+        g_sreg_ok[i] = 0;
+    }
+    g_reg_gen++;
+    registry_unlock();
+
+    for (uint32_t i = 0; i < hdr.n_treg; i++) {
+        tex_t t = saved_tregs[i].t;
+        view_t v = saved_tregs[i].v;
+        mtl_reg_tex(saved_tregs[i].id, &t, saved_tregs[i].has_v ? &v : NULL);
+    }
+    for (uint32_t i = 0; i < hdr.n_sreg; i++) {
+        samp_par sp = saved_sregs[i].p;
+        mtl_reg_samp(saved_sregs[i].id, &sp);
+    }
+
+    /* 3. Unconditionally clear cached Metal textures & storage maps on EVERY load
+       (same-session AND cold-boot) so scene transitions never retain stale textures;
+       preserve external swapchain serials (k >= 1<<62). */
+    pthread_mutex_lock(&g_smu);
+    while (g_stor_ndet > 0) {
+        stor_ent *de = g_stor_det[--g_stor_ndet];
+        stor_det_drop_locked(de);
+    }
+    if (g_by_storage.n > 0) {
+        stor_ent **all_st = malloc((size_t)g_by_storage.n * sizeof *all_st);
+        uint32_t nst = 0;
+        for (uint32_t i = 0; i < g_by_storage.cap && all_st; i++) {
+            if (g_by_storage.vals[i]) all_st[nst++] = (stor_ent *)g_by_storage.vals[i];
+        }
+        for (uint32_t i = 0; i < nst; i++) stor_drop_locked(all_st[i]);
+        free(all_st);
+    }
+    nvn_hm_clear(&g_stor_of_obj, NULL);
+
+    if (g_by_serial.n > 0) {
+        uint64_t *drop_sers = malloc((size_t)g_by_serial.n * sizeof(uint64_t));
+        uint32_t nd = 0;
+        for (uint32_t i = 0; i < g_by_serial.cap && drop_sers; i++) {
+            if (!g_by_serial.vals[i]) continue;
+            uint64_t k = 0;
+            memcpy(&k, g_by_serial.keys + (size_t)i * g_by_serial.klen, 8);
+            if (k < (1ull << 62)) drop_sers[nd++] = k;
+        }
+        for (uint32_t i = 0; i < nd; i++) {
+            uint64_t k = drop_sers[i];
+            id old = hm_get_id(&g_by_serial, &k);
+            if (old) defer_obj_release(old);
+            hm_del_id(&g_by_serial, &k);
+        }
+        free(drop_sers);
+    }
+
+    totk_serial_destroy(&g_gpu_owned);
+    for (uint32_t i = 0; i < hdr.n_gpu_owned; i++) totk_serial_add(&g_gpu_owned, saved_owned[i]);
+    atomic_fetch_add(&g_owned_gen, 1);
+
+    totk_serial_destroy(&g_dead_serial);
+    for (uint32_t i = 0; i < hdr.n_dead_serial; i++) totk_serial_add(&g_dead_serial, saved_dead[i]);
+    g_dead_put_n = 0;
+
+    ser_bump_locked(0);
+    pthread_mutex_unlock(&g_smu);
+
+    args_dirty_all();
+    MLOG("[nvn-ss] Metal registries restored: pools=%u treg=%u sreg=%u owned=%u dead=%u",
+         hdr.n_pools, hdr.n_treg, hdr.n_sreg, hdr.n_gpu_owned, hdr.n_dead_serial);
+    return 1;
 }

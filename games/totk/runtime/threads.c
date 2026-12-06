@@ -44,6 +44,11 @@ __attribute__((weak)) int runtime_thread_env_buffers(void **tls_out, size_t *tls
     if (tlr_len_out) *tlr_len_out = 0;
     return 0;
 }
+__attribute__((weak)) void runtime_thread_init_bare(void) { runtime_thread_init(); }
+__attribute__((weak)) void dm_tls_ss_reconcile(const uintptr_t *tls_addrs, const uintptr_t *tlr_addrs, int count) { (void)tls_addrs; (void)tlr_addrs; (void)count; }
+__attribute__((weak)) void dm_tls_ss_adopt_current(uintptr_t tls_addr, uintptr_t tlr_addr) { (void)tls_addr; (void)tlr_addr; }
+__attribute__((weak)) void dm_tls_ss_disown_current(void) {}
+__attribute__((weak)) void *dm_ipc_ss_recreate_session(const char *name) { (void)name; return NULL; }
 
 #define R_TIMEOUT     0xEA01u   // 内核模块 1，描述 117 | Kernel module 1, description 117
 #define R_CANCELLED   0xEC01u   // 118
@@ -92,7 +97,8 @@ typedef struct thr {
     uint64_t ss_sleep_dl, ss_x18, ss_tls, ss_tlr;
     uint32_t ss_w_handles[64];
     int ss_wn;
-    int ss_in_sig, ss_parked, ss_action;   // 0=resume, 1=kill, 2=restore_ctx, 3=restore_wait, 4=unstarted
+    int ss_in_sig, ss_parked, ss_action, ss_wait_armed, ss_woken_p1;   // 0=resume, 1=kill, 2=restore_ctx, 3=restore_wait, 4=unstarted
+    uint8_t *ss_tramp_stack;
     dm_ss_thr_snap_t *ss_restore;
     int ctx_ok;
     uint64_t ctx_x[29], ctx_fp, ctx_lr, ctx_sp, ctx_pc;
@@ -224,6 +230,7 @@ static int64_t block(thr_t *t,int kind,int64_t ns) {
 }
 static int64_t block_inner(thr_t *t, int kind, int64_t ns) {
     t->wkind = kind; t->woke = 0; t->next = g_wait; g_wait = t; t->wseq = ++g_wseq;
+    if (!t->ss_wait_armed) { t->ss_wait_armed = 1; pthread_cond_broadcast(&g_ss_cv); }
     if (ns == 0) { wait_unlink(t); t->wkind = 0; return R_TIMEOUT; }
     struct timespec dl;
     int det_wait = ns > 0 && dm_detclock_enabled();
@@ -298,6 +305,8 @@ static void *thread_main(void *p) {
 
     guest_thread_init();
     runtime_thread_env_buffers(&t->ss_tls_buf, &t->ss_tls_len, &t->ss_tlr_buf, &t->ss_tlr_len);
+    t->ss_tls = runtime_keys[1] ? (uint64_t)(uintptr_t)pthread_getspecific(runtime_keys[1]) : 0;
+    t->ss_tlr = runtime_keys[2] ? (uint64_t)(uintptr_t)pthread_getspecific(runtime_keys[2]) : 0;
     pthread_mutex_lock(&G);
     while (!t->started) {
         if (t->ss_action) ss_apply_action_locked(t);
@@ -312,6 +321,7 @@ static void *thread_main(void *p) {
 }
 static void thr_free(thr_t *t) {   // 持 G；从全部线程链摘下并释放 | Holding G; unlink from the all-threads chain and free
     for (thr_t **p = &g_all; *p; p = &(*p)->all) if (*p == t) { *p = t->all; break; }
+    free(t->ss_tramp_stack);
     pthread_cond_destroy(&t->cv); pthread_cond_destroy(&t->pcv); free(t);
 }
 static void thr_put(thr_t *t) {   // holding G
@@ -694,12 +704,16 @@ void hle_bind_system_event(void *ev, int autoclear) {      // 必须在客体线
     pthread_mutex_unlock(&g_se_lock);
 }
 void hle_signal_system_event(void *ev) {   // 未绑定的按手动清除即时绑定（只能在客体线程上发生） | An unbound one is bound on the spot as manual-clear (can only happen on a guest thread)
+    if (atomic_load_explicit(&g_ss_world_stopped, memory_order_acquire)) return;
     pthread_mutex_lock(&g_se_lock); uint32_t wh = se_find(ev); pthread_mutex_unlock(&g_se_lock);
-    if (!wh) { hle_bind_system_event(ev, 0); pthread_mutex_lock(&g_se_lock); wh = se_find(ev); pthread_mutex_unlock(&g_se_lock); }
+    if (!wh) {
+        if (!g_keythr || !pthread_getspecific(g_keythr)) return;
+        hle_bind_system_event(ev, 0);
+        pthread_mutex_lock(&g_se_lock); wh = se_find(ev); pthread_mutex_unlock(&g_se_lock);
+    }
     pthread_mutex_lock(&G);
-    event_t *e = h_get(wh, O_EVENT_W);
-    if (!e) die("SystemEvent 写端句柄失效 %#x", wh);
-    e->signaled = 1; wake_sync_waiters();
+    event_t *e = h_peek(wh, O_EVENT_W);
+    if (e) { e->signaled = 1; wake_sync_waiters(); }
     pthread_mutex_unlock(&G);
 }
 
@@ -720,8 +734,10 @@ uint32_t runtime_event_readable(uint32_t hw) {
     e->refs++; uint32_t hr = h_new(O_EVENT_R, e); pthread_mutex_unlock(&G); return hr;
 }
 void runtime_event_signal(uint32_t hw) {
-    pthread_mutex_lock(&G); event_t *e = h_get(hw, O_EVENT_W); if (!e) die("service event handle %#x", hw);
-    e->signaled = 1; wake_sync_waiters(); pthread_mutex_unlock(&G);
+    if (atomic_load_explicit(&g_ss_world_stopped, memory_order_acquire)) return;
+    pthread_mutex_lock(&G); event_t *e = h_peek(hw, O_EVENT_W);
+    if (e) { e->signaled = 1; wake_sync_waiters(); }
+    pthread_mutex_unlock(&G);
 }
 
 // ---------- Diagnostics: TOTK_DUMP_AFTER=<seconds> prints every guest thread's wait state and guest return chain ----------
@@ -817,6 +833,11 @@ __attribute__((constructor)) static void dump_init(void) {
 }
 
 // ---------- Save State Stop-the-World & Thread / Kernel Object Restore ----------
+static void ss_sig_trampoline(thr_t *t) {
+    pthread_mutex_lock(&G);
+    ss_apply_action_locked(t);
+}
+
 static void ss_pause_sig_handler(int sig, siginfo_t *info, void *uctx) {
     (void)sig; (void)info;
     thr_t *t = g_keythr ? pthread_getspecific(g_keythr) : NULL;
@@ -869,17 +890,27 @@ static void ss_pause_sig_handler(int sig, siginfo_t *info, void *uctx) {
             if (runtime_keys[0]) pthread_setspecific(runtime_keys[0], (void *)(uintptr_t)rs->ctx.x18_slot);
             if (runtime_keys[1]) pthread_setspecific(runtime_keys[1], (void *)(uintptr_t)rs->ctx.tls_slot);
             if (runtime_keys[2]) pthread_setspecific(runtime_keys[2], (void *)(uintptr_t)rs->ctx.tlr_slot);
+            dm_tls_ss_adopt_current((uintptr_t)rs->ctx.tls_slot, (uintptr_t)rs->ctx.tlr_slot);
             if (t->hle_stack_top) runtime_hle_stack_set(t->hle_stack_top);
-            void *tls_p = NULL, *tlr_p = NULL; size_t tls_l = 0, tlr_l = 0;
-            if (runtime_thread_env_buffers(&tls_p, &tls_l, &tlr_p, &tlr_l)) {
-                if (rs->tls_copy && tls_p && rs->tls_len == tls_l) memcpy(tls_p, rs->tls_copy, tls_l);
-                if (rs->tlr_copy && tlr_p && rs->tlr_len == tlr_l) memcpy(tlr_p, rs->tlr_copy, tlr_l);
-            }
-            free(rs->tls_copy); free(rs->tlr_copy); free(rs);
+            free(rs);
             pthread_mutex_unlock(&G);
             return;
         }
-        if (t->ss_action) ss_apply_action_locked(t);
+        if (t->ss_action) {
+            /* Return cleanly via kernel sigreturn (unmasking SIGUSR2 and leaving sigaltstack)
+               onto a dedicated 64 KiB host stack before executing ss_apply_action_locked(t). */
+            if (t->ss_tramp_stack) {
+                struct __darwin_arm_thread_state64 *wss = &uc->uc_mcontext->__ss;
+                wss->__x[0] = (uint64_t)(uintptr_t)t;
+                __darwin_arm_thread_state64_set_fp(*wss, 0);
+                __darwin_arm_thread_state64_set_lr_fptr(*wss, (void *)0);
+                __darwin_arm_thread_state64_set_sp(*wss, ((uintptr_t)t->ss_tramp_stack + 65536 - 64) & ~(uintptr_t)15);
+                __darwin_arm_thread_state64_set_pc_fptr(*wss, (void *)ss_sig_trampoline);
+                pthread_mutex_unlock(&G);
+                return;
+            }
+            ss_apply_action_locked(t);
+        }
     }
     pthread_mutex_unlock(&G);
 }
@@ -927,19 +958,15 @@ void thr_svc_leave(void) {
     pthread_mutex_unlock(&G);
 }
 
-static void ss_restore_tls_buffers(const dm_ss_thr_snap_t *rs) {
+static void ss_restore_tls_slots(const dm_ss_thr_snap_t *rs) {
     if (runtime_keys[0]) pthread_setspecific(runtime_keys[0], (void *)(uintptr_t)rs->ctx.x18_slot);
     if (runtime_keys[1]) pthread_setspecific(runtime_keys[1], (void *)(uintptr_t)rs->ctx.tls_slot);
     if (runtime_keys[2]) pthread_setspecific(runtime_keys[2], (void *)(uintptr_t)rs->ctx.tlr_slot);
-    void *tls_p = NULL, *tlr_p = NULL; size_t tls_l = 0, tlr_l = 0;
-    if (runtime_thread_env_buffers(&tls_p, &tls_l, &tlr_p, &tlr_l)) {
-        if (rs->tls_copy && tls_p && rs->tls_len == tls_l) memcpy(tls_p, rs->tls_copy, tls_l);
-        if (rs->tlr_copy && tlr_p && rs->tlr_len == tlr_l) memcpy(tlr_p, rs->tlr_copy, tlr_l);
-    }
+    dm_tls_ss_adopt_current((uintptr_t)rs->ctx.tls_slot, (uintptr_t)rs->ctx.tlr_slot);
 }
 
 static _Noreturn void ss_reenter_wait_and_resume(thr_t *t, dm_ss_thr_snap_t *rs) {
-    ss_restore_tls_buffers(rs);
+    ss_restore_tls_slots(rs);
 
     /* Reconstruct post-SVC CPU context from the saved gate.S 816-byte register frame */
     uint64_t rframe[102];
@@ -962,6 +989,7 @@ static _Noreturn void ss_reenter_wait_and_resume(thr_t *t, dm_ss_thr_snap_t *rs)
         t->wkey = rs->wkey;
         t->wtag = rs->wtag;
         res = block(t, rs->wkind, rs->rem_timeout_ns);
+        if (!t->ss_wait_armed) { t->ss_wait_armed = 1; pthread_cond_broadcast(&g_ss_cv); }
         pthread_mutex_unlock(&G);
     } else if (rs->wkind == 4) {
         int n = rs->wn;
@@ -982,9 +1010,13 @@ static _Noreturn void ss_reenter_wait_and_resume(thr_t *t, dm_ss_thr_snap_t *rs)
             if (ns > 0 && left <= 0) { res = R_TIMEOUT; break; }
             if (block(t, 4, left) == R_TIMEOUT) { res = R_TIMEOUT; break; }
         }
+        if (!t->ss_wait_armed) { t->ss_wait_armed = 1; pthread_cond_broadcast(&g_ss_cv); }
         pthread_mutex_unlock(&G);
     } else if (rs->last_svc == 0x0B && rs->rem_timeout_ns > 0) {
-        pthread_mutex_lock(&G); core_put(t); t->sleeping = 1; t->ss_sleep_dl = now_ns() + (uint64_t)rs->rem_timeout_ns; pthread_mutex_unlock(&G);
+        pthread_mutex_lock(&G);
+        core_put(t); t->sleeping = 1; t->ss_sleep_dl = now_ns() + (uint64_t)rs->rem_timeout_ns;
+        t->ss_wait_armed = 1; pthread_cond_broadcast(&g_ss_cv);
+        pthread_mutex_unlock(&G);
         uint64_t dl = t->ss_sleep_dl;
         for (;;) {
             if (atomic_load_explicit(&g_ss_world_stopped, memory_order_acquire)) {
@@ -992,11 +1024,11 @@ static _Noreturn void ss_reenter_wait_and_resume(thr_t *t, dm_ss_thr_snap_t *rs)
                 t->ss_parked = 1;
                 pthread_cond_broadcast(&t->pcv);
                 while (atomic_load_explicit(&g_ss_world_stopped, memory_order_acquire)) {
-                    if (t->ss_action) { t->sleeping = 0; t->ss_parked = 0; t->ss_sleep_dl = 0; free(rs->tls_copy); free(rs->tlr_copy); free(rs); ss_apply_action_locked(t); }
+                    if (t->ss_action) { t->sleeping = 0; t->ss_parked = 0; t->ss_sleep_dl = 0; free(rs); ss_apply_action_locked(t); }
                     pthread_cond_wait(&t->pcv, &G);
                 }
                 t->ss_parked = 0;
-                if (t->ss_action) { t->sleeping = 0; t->ss_sleep_dl = 0; free(rs->tls_copy); free(rs->tlr_copy); free(rs); ss_apply_action_locked(t); }
+                if (t->ss_action) { t->sleeping = 0; t->ss_sleep_dl = 0; free(rs); ss_apply_action_locked(t); }
                 pthread_mutex_unlock(&G);
             }
             uint64_t cur_ns = now_ns();
@@ -1007,6 +1039,10 @@ static _Noreturn void ss_reenter_wait_and_resume(thr_t *t, dm_ss_thr_snap_t *rs)
             nanosleep(&ts, 0);
         }
         pthread_mutex_lock(&G); t->sleeping = 0; t->ss_sleep_dl = 0; core_take(t); pthread_mutex_unlock(&G);
+    } else {
+        pthread_mutex_lock(&G);
+        t->ss_wait_armed = 1; pthread_cond_broadcast(&g_ss_cv);
+        pthread_mutex_unlock(&G);
     }
 
     pthread_mutex_lock(&G);
@@ -1018,14 +1054,14 @@ static _Noreturn void ss_reenter_wait_and_resume(thr_t *t, dm_ss_thr_snap_t *rs)
     t->paused = 0;
     atomic_fetch_and_explicit(&t->svc_state, ~1, memory_order_release);
     atomic_store_explicit(&t->svc_regs, NULL, memory_order_release);
-    if (t->ss_action) { free(rs->tls_copy); free(rs->tlr_copy); free(rs); ss_apply_action_locked(t); }
+    if (t->ss_action) { free(rs); ss_apply_action_locked(t); }
     core_take(t);
     pthread_mutex_unlock(&G);
 
     if (rs->last_svc != 0x0B) ret_ctx.x[0] = (uint64_t)res;
     if (rs->wkind == 4) ret_ctx.x[1] = idx >= 0 ? (uint64_t)idx : 0;
     if (t->hle_stack_top) runtime_hle_stack_set(t->hle_stack_top);
-    free(rs->tls_copy); free(rs->tlr_copy); free(rs);
+    free(rs);
     dm_ctx_restore(&ret_ctx);
 }
 
@@ -1039,11 +1075,12 @@ static _Noreturn void ss_apply_action_locked(thr_t *t) {
     atomic_fetch_and_explicit(&t->svc_state, ~3, memory_order_release);
     atomic_store_explicit(&t->svc_regs, NULL, memory_order_release);
 
-    if (act == 1) {   /* Kill post-snapshot thread cleanly */
-        if (rs) { free(rs->tls_copy); free(rs->tlr_copy); free(rs); }
+    if (act == 1) {   /* Kill post-snapshot thread cleanly without touching restored TLS slots */
+        free(rs);
         core_put(t);
         t->exited = 1;
         t->closed = 1;
+        dm_tls_ss_disown_current();
         pthread_setspecific(g_keythr, NULL);
         if (t->refs == 0) thr_free(t);
         pthread_mutex_unlock(&G);
@@ -1051,7 +1088,8 @@ static _Noreturn void ss_apply_action_locked(thr_t *t) {
     }
 
     if (act == 4 && rs) {   /* Unstarted thread: wait until StartThread */
-        free(rs->tls_copy); free(rs->tlr_copy); free(rs);
+        free(rs);
+        if (!runtime_keys[1] || !pthread_getspecific(runtime_keys[1])) guest_thread_init();
         core_put(t);
         while (!t->started && !t->closed) {
             if (t->ss_action) ss_apply_action_locked(t);
@@ -1073,16 +1111,17 @@ static _Noreturn void ss_apply_action_locked(thr_t *t) {
 
     if (act == 2 && rs) {   /* Restore pure guest CPU context directly */
         dm_cpu_ctx_t ctx = rs->ctx;
-        ss_restore_tls_buffers(rs);
+        ss_restore_tls_slots(rs);
         int need_core = rs->cur_core >= 0;
-        free(rs->tls_copy); free(rs->tlr_copy); free(rs);
+        free(rs);
         if (need_core) core_take(t);
         pthread_mutex_unlock(&G);
         if (t->hle_stack_top) runtime_hle_stack_set(t->hle_stack_top);
         dm_ctx_restore(&ctx);
     }
 
-    if (rs) { free(rs->tls_copy); free(rs->tlr_copy); free(rs); }
+    free(rs);
+    dm_tls_ss_disown_current();
     pthread_mutex_unlock(&G);
     pthread_exit(NULL);
 }
@@ -1092,11 +1131,12 @@ static void *ss_respawn_main(void *p) {
     pthread_setspecific(g_keythr, t);
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     t->mport = pthread_mach_thread_np(pthread_self());
-    guest_thread_init();
+    runtime_thread_init_bare();
     { volatile char marker = 0; t->hle_stack_top = ((uintptr_t)&marker - 1024) & ~(uintptr_t)15; runtime_hle_stack_set(t->hle_stack_top); }
     pthread_mutex_lock(&G);
     t->ss_parked = 1;
     pthread_cond_broadcast(&t->pcv);
+    pthread_cond_broadcast(&g_ss_cv);
     while (atomic_load_explicit(&g_ss_world_stopped, memory_order_acquire)) pthread_cond_wait(&t->pcv, &G);
     t->ss_parked = 0;
     ss_apply_action_locked(t);
@@ -1164,17 +1204,17 @@ int dm_thr_ss_stop_world(dm_ss_world_t *out) {
         return 1;
     }
 
-    /* 3. Capture thread snapshots */
+    /* 3. Capture thread snapshots (including exited-but-unclosed thread handles!) */
     out->next_id = g_next_id;
     out->caller_handle = me ? me->handle : 0;
     int n_thr = 0;
-    for (thr_t *t = g_all; t; t = t->all) if (!t->exited) n_thr++;
+    for (thr_t *t = g_all; t; t = t->all) if (!t->exited || !t->closed) n_thr++;
     if (n_thr > 0) {
         out->threads = calloc((size_t)n_thr, sizeof(dm_ss_thr_snap_t));
         int k = 0;
         uint64_t cur_ns = now_ns();
         for (thr_t *t = g_all; t && k < n_thr; t = t->all) {
-            if (t->exited) continue;
+            if (t->exited && t->closed) continue;
             dm_ss_thr_snap_t *s = &out->threads[k++];
             s->handle = t->handle;
             s->id = t->id;
@@ -1190,24 +1230,23 @@ int dm_thr_ss_stop_world(dm_ss_world_t *out) {
             s->last_svc = t->last_svc;
             s->svc_pc = t->svc_pc;
 
-            if (t->ss_tls_buf && t->ss_tls_len) {
-                s->tls_copy = malloc(t->ss_tls_len);
-                if (s->tls_copy) { memcpy(s->tls_copy, t->ss_tls_buf, t->ss_tls_len); s->tls_len = t->ss_tls_len; }
-            }
-            if (t->ss_tlr_buf && t->ss_tlr_len) {
-                s->tlr_copy = malloc(t->ss_tlr_len);
-                if (s->tlr_copy) { memcpy(s->tlr_copy, t->ss_tlr_buf, t->ss_tlr_len); s->tlr_len = t->ss_tlr_len; }
-            }
             uint64_t *sregs = atomic_load_explicit(&t->svc_regs, memory_order_acquire);
             if (sregs) {
                 memcpy(s->svc_regs, sregs, sizeof s->svc_regs);
                 s->has_svc_regs = 1;
             }
-            if (t == me) {
+            if (t->exited) {
+                s->mode = DM_SS_THR_EXITED;
+            } else if (t == me) {
                 s->mode = DM_SS_THR_CALLER;
+                s->ctx.x18_slot = runtime_keys[0] ? (uint64_t)(uintptr_t)pthread_getspecific(runtime_keys[0]) : 0;
+                s->ctx.tls_slot = runtime_keys[1] ? (uint64_t)(uintptr_t)pthread_getspecific(runtime_keys[1]) : 0;
+                s->ctx.tlr_slot = runtime_keys[2] ? (uint64_t)(uintptr_t)pthread_getspecific(runtime_keys[2]) : 0;
             } else if (!t->started) {
                 s->mode = DM_SS_THR_UNSTARTED;
-            } else if (t->wkind != 0 || t->sleeping) {
+                s->ctx.tls_slot = t->ss_tls;
+                s->ctx.tlr_slot = t->ss_tlr;
+            } else if (t->wkind != 0 || t->sleeping || t->ss_parked) {
                 s->mode = DM_SS_THR_SVC_WAIT;
                 s->ctx.x18_slot = t->ss_x18; s->ctx.tls_slot = t->ss_tls; s->ctx.tlr_slot = t->ss_tlr;
             } else if (t->ctx_ok) {
@@ -1239,10 +1278,42 @@ int dm_thr_ss_stop_world(dm_ss_world_t *out) {
         out->n_threads = k;
     }
 
-    /* 4. Capture all Horizon kernel event handles (preserving O_SESSION / O_TMEM untouched) */
+    /* 4. Capture all Horizon kernel event handles, plus O_SESSION / O_TMEM IPC handles */
     event_t **seen_ev = calloc(MAX_H, sizeof(event_t *));
     dm_ss_evt_snap_t *ev_tmp = calloc(MAX_H, sizeof(dm_ss_evt_snap_t));
-    int n_ev = 0;
+    int n_ev = 0, n_sess = 0, n_tmem = 0;
+    for (int i = 1; i < MAX_H; i++) {
+        if (g_h[i].type == O_SESSION) n_sess++;
+        else if (g_h[i].type == O_TMEM) n_tmem++;
+    }
+    if (n_sess > 0) {
+        out->sessions = calloc((size_t)n_sess, sizeof(dm_ss_ipc_sess_snap_t));
+        if (out->sessions) {
+            int si = 0;
+            for (int i = 1; i < MAX_H && si < n_sess; i++) {
+                if (g_h[i].type != O_SESSION) continue;
+                IpcSession *s = (IpcSession *)g_h[i].obj;
+                out->sessions[si].handle = (uint32_t)(0x1000 + i);
+                if (s && s->name) strlcpy(out->sessions[si].name, s->name, sizeof out->sessions[si].name);
+                si++;
+            }
+            out->n_sessions = si;
+        }
+    }
+    if (n_tmem > 0) {
+        out->tmems = calloc((size_t)n_tmem, sizeof(dm_ss_ipc_tmem_snap_t));
+        if (out->tmems) {
+            int ti = 0;
+            for (int i = 1; i < MAX_H && ti < n_tmem; i++) {
+                if (g_h[i].type != O_TMEM) continue;
+                IpcTransferMemory *tm = (IpcTransferMemory *)g_h[i].obj;
+                out->tmems[ti].handle = (uint32_t)(0x1000 + i);
+                if (tm) { out->tmems[ti].addr = tm->addr; out->tmems[ti].size = tm->size; out->tmems[ti].perm = tm->perm; }
+                ti++;
+            }
+            out->n_tmems = ti;
+        }
+    }
     if (seen_ev && ev_tmp) {
         for (int i = 1; i < MAX_H; i++) {
             if (g_h[i].type != O_EVENT_W && g_h[i].type != O_EVENT_R) continue;
@@ -1273,10 +1344,10 @@ int dm_thr_ss_stop_world(dm_ss_world_t *out) {
     /* 5. Capture SystemEvent bindings (g_se) */
     pthread_mutex_lock(&g_se_lock);
     if (g_nse > 0) {
-        out->se_list = malloc((size_t)g_nse * sizeof(dm_ss_se_snap_t));
+        out->se_list = calloc((size_t)g_nse, sizeof(dm_ss_se_snap_t));
         if (out->se_list) {
             for (int i = 0; i < g_nse; i++) {
-                out->se_list[i].ev = g_se[i].ev;
+                out->se_list[i].ev = (uint64_t)(uintptr_t)g_se[i].ev;
                 out->se_list[i].wh = g_se[i].wh;
             }
             out->n_se = g_nse;
@@ -1288,14 +1359,29 @@ int dm_thr_ss_stop_world(dm_ss_world_t *out) {
     return 1;
 }
 
-int dm_thr_ss_restore_world(const dm_ss_world_t *snap) {
+static void ss_reloc_thr_snap(dm_ss_thr_snap_t *s, uint64_t img_lo, uint64_t img_hi, int64_t img_delta) {
+    if (!img_delta || img_hi <= img_lo) return;
+    if (s->entry >= img_lo && s->entry < img_hi) s->entry += (uint64_t)img_delta;
+    if (s->svc_pc >= img_lo && s->svc_pc < img_hi) s->svc_pc += (uint64_t)img_delta;
+    if (s->ctx.pc >= img_lo && s->ctx.pc < img_hi) s->ctx.pc += (uint64_t)img_delta;
+    for (int k = 0; k < 31; k++) {
+        if (s->ctx.x[k] >= img_lo && s->ctx.x[k] < img_hi) s->ctx.x[k] += (uint64_t)img_delta;
+    }
+    if (s->has_svc_regs) {
+        for (int k = 0; k < 102; k++) {
+            if (s->svc_regs[k] >= img_lo && s->svc_regs[k] < img_hi) s->svc_regs[k] += (uint64_t)img_delta;
+        }
+    }
+}
+
+int dm_thr_ss_restore_world(const dm_ss_world_t *snap, uint64_t saved_img_lo, uint64_t saved_img_hi, int64_t img_delta) {
     if (!snap) return 0;
     thr_t *me = g_keythr ? pthread_getspecific(g_keythr) : NULL;
     pthread_mutex_lock(&G);
 
     g_next_id = snap->next_id;
 
-    /* 1. Clear thread & event handles in g_h[] while keeping O_SESSION / O_TMEM intact.
+    /* 1. Reconcile thread, event, and IPC handles in g_h[].
      *    Preserve live event_t structs whose handle_w still matches snapshot so host-held
      *    references (vsync, audio, IPC) stay valid in-place! */
     event_t **live_by_w = calloc(MAX_H, sizeof(event_t *));
@@ -1308,6 +1394,39 @@ int dm_thr_ss_restore_world(const dm_ss_world_t *snap) {
             g_h[i].type = O_FREE; g_h[i].obj = NULL;
         } else if (g_h[i].type == O_THREAD) {
             g_h[i].type = O_FREE; g_h[i].obj = NULL;
+        }
+    }
+
+    /* Restore saved O_SESSION handles (preserving existing matching sessions; recreating on cold boot) */
+    for (int i = 0; i < snap->n_sessions; i++) {
+        uint32_t h = snap->sessions[i].handle;
+        if (h < 0x1001 || h - 0x1000 >= MAX_H) continue;
+        unsigned slot = h - 0x1000;
+        if (g_h[slot].type == O_SESSION) {
+            IpcSession *cur_s = (IpcSession *)g_h[slot].obj;
+            if (cur_s && cur_s->name && !strcmp(cur_s->name, snap->sessions[i].name)) continue;
+        }
+        void *ns = dm_ipc_ss_recreate_session(snap->sessions[i].name);
+        if (ns) {
+            g_h[slot].type = O_SESSION;
+            g_h[slot].obj = ns;
+        }
+    }
+    /* Restore saved O_TMEM handles */
+    for (int i = 0; i < snap->n_tmems; i++) {
+        uint32_t h = snap->tmems[i].handle;
+        if (h < 0x1001 || h - 0x1000 >= MAX_H) continue;
+        unsigned slot = h - 0x1000;
+        if (g_h[slot].type == O_TMEM && g_h[slot].obj) {
+            IpcTransferMemory *tm = (IpcTransferMemory *)g_h[slot].obj;
+            tm->addr = snap->tmems[i].addr; tm->size = snap->tmems[i].size; tm->perm = snap->tmems[i].perm;
+        } else {
+            IpcTransferMemory *tm = malloc(sizeof *tm);
+            if (tm) {
+                *tm = (IpcTransferMemory){ snap->tmems[i].addr, snap->tmems[i].size, snap->tmems[i].perm };
+                g_h[slot].type = O_TMEM;
+                g_h[slot].obj = tm;
+            }
         }
     }
 
@@ -1335,7 +1454,6 @@ int dm_thr_ss_restore_world(const dm_ss_world_t *snap) {
             }
         }
     }
-    /* Free any post-snapshot event_t objects that are no longer in the snapshot */
     if (live_by_w && kept_live) {
         for (int i = 1; i < MAX_H; i++) {
             if (live_by_w[i] && !kept_live[i]) free(live_by_w[i]);
@@ -1348,31 +1466,79 @@ int dm_thr_ss_restore_world(const dm_ss_world_t *snap) {
     pthread_mutex_lock(&g_se_lock);
     g_nse = snap->n_se <= 512 ? snap->n_se : 512;
     for (int i = 0; i < g_nse; i++) {
-        g_se[i].ev = snap->se_list[i].ev;
+        g_se[i].ev = (void *)(uintptr_t)snap->se_list[i].ev;
         g_se[i].wh = snap->se_list[i].wh;
     }
     pthread_mutex_unlock(&g_se_lock);
+
+    /* Reconcile fixed TLS/TLR arena slot usage with the snapshot's live threads */
+    {
+        int cap = snap->n_threads + 16;
+        uintptr_t *tls_a = calloc((size_t)cap, sizeof(uintptr_t));
+        uintptr_t *tlr_a = calloc((size_t)cap, sizeof(uintptr_t));
+        int cnt = 0;
+        if (tls_a && tlr_a) {
+            for (int i = 0; i < snap->n_threads && cnt < cap; i++) {
+                if (snap->threads[i].mode == DM_SS_THR_EXITED) continue;
+                tls_a[cnt] = (uintptr_t)snap->threads[i].ctx.tls_slot;
+                tlr_a[cnt] = (uintptr_t)snap->threads[i].ctx.tlr_slot;
+                cnt++;
+            }
+            dm_tls_ss_reconcile(tls_a, tlr_a, cnt);
+        }
+        free(tls_a);
+        free(tlr_a);
+    }
 
     /* Reset virtual core table cleanly */
     for (int c = 0; c < NCORE; c++) g_core_owner[c] = NULL;
     g_core_wait = NULL;
 
-    /* 2. Reconcile existing live guest threads against snapshot */
-    for (thr_t *t = g_all; t; t = t->all) {
-        if (t == me || t->exited) continue;
+    /* Identify the snapshot's caller thread entry so `me` adopts its exact identity (even on cold boot!) */
+    const dm_ss_thr_snap_t *caller_snap = NULL;
+    for (int i = 0; i < snap->n_threads; i++) {
+        if (snap->threads[i].mode == DM_SS_THR_CALLER) { caller_snap = &snap->threads[i]; break; }
+    }
+    if (!caller_snap && me) {
+        for (int i = 0; i < snap->n_threads; i++) {
+            if (snap->threads[i].id == me->id) { caller_snap = &snap->threads[i]; break; }
+        }
+    }
+
+    uint8_t *matched_snap = calloc((size_t)(snap->n_threads ? snap->n_threads : 1), 1);
+
+    /* 2. Match existing non-caller threads to non-caller snapshot entries; mark extras for clean exit */
+    for (thr_t *t = g_all; t; ) {
+        thr_t *next_t = t->all;
+        if (t == me) { t = next_t; continue; }
+        if (t->exited) {
+            /* Reclaim stale exited-unclosed thread handles; snapshot's DM_SS_THR_EXITED entries are recreated below */
+            t->closed = 1;
+            if (t->refs == 0) thr_free(t);
+            t = next_t;
+            continue;
+        }
         t->cur_core = -1;
         t->cnext = NULL;
         t->preempt = 0;
-        const dm_ss_thr_snap_t *match = NULL;
+        int match_i = -1;
         for (int i = 0; i < snap->n_threads; i++) {
-            if (snap->threads[i].id == t->id) { match = &snap->threads[i]; break; }
+            if (matched_snap[i] || &snap->threads[i] == caller_snap) continue;
+            if (snap->threads[i].mode == DM_SS_THR_EXITED) continue;
+            if (snap->threads[i].id == t->id) { match_i = i; break; }
         }
-        if (!match) {
-            t->ss_action = 1;   /* kill post-snapshot thread */
+        if (match_i < 0) {
+            t->ss_action = 1;   /* kill post-snapshot / unrelated cold-boot thread */
             t->ss_restore = NULL;
+            t->ss_wait_armed = 1;
+            if (t->ss_in_sig && !t->ss_tramp_stack) t->ss_tramp_stack = malloc(65536);
+            t = next_t;
             continue;
         }
+        matched_snap[match_i] = 1;
+        const dm_ss_thr_snap_t *match = &snap->threads[match_i];
         t->handle = match->handle;
+        t->entry = match->entry; t->arg = match->arg; t->stack_top = match->stack_top;
         t->prio = match->prio; t->core = match->core; t->mask = match->mask;
         t->started = match->started; t->closed = match->closed; t->cancel = match->cancel;
         if (!match->closed && match->handle >= 0x1001 && match->handle - 0x1000 < MAX_H) {
@@ -1381,58 +1547,70 @@ int dm_thr_ss_restore_world(const dm_ss_world_t *snap) {
         }
         dm_ss_thr_snap_t *copy = malloc(sizeof *copy);
         *copy = *match;
-        copy->tls_copy = NULL; copy->tlr_copy = NULL;
-        if (match->tls_copy && match->tls_len) {
-            copy->tls_copy = malloc(match->tls_len);
-            if (copy->tls_copy) memcpy(copy->tls_copy, match->tls_copy, match->tls_len);
-        }
-        if (match->tlr_copy && match->tlr_len) {
-            copy->tlr_copy = malloc(match->tlr_len);
-            if (copy->tlr_copy) memcpy(copy->tlr_copy, match->tlr_copy, match->tlr_len);
-        }
+        ss_reloc_thr_snap(copy, saved_img_lo, saved_img_hi, img_delta);
         t->ss_restore = copy;
         if (match->mode == DM_SS_THR_UNSTARTED) t->ss_action = 4;
         else if (match->mode == DM_SS_THR_SVC_WAIT) t->ss_action = 3;
         else t->ss_action = 2;
+        t->ss_wait_armed = (t->ss_action == 3) ? 0 : 1;
+        if (t->ss_in_sig && t->ss_action != 2 && !t->ss_tramp_stack) t->ss_tramp_stack = malloc(65536);
         if (t->ss_action == 2 && match->cur_core >= 0 && match->cur_core < NCORE && !g_core_owner[match->cur_core]) {
             t->cur_core = match->cur_core;
             g_core_owner[match->cur_core] = t;
         }
+        t = next_t;
     }
 
-    /* Re-register caller thread handle & virtual core */
+    /* Re-register caller thread `me` adopting caller_snap's exact id/handle/attributes/virtual core */
     if (me) {
         me->cur_core = -1; me->cnext = NULL; me->preempt = 0;
-        for (int i = 0; i < snap->n_threads; i++) {
-            if (snap->threads[i].id == me->id) {
-                me->handle = snap->threads[i].handle;
-                me->prio = snap->threads[i].prio;
-                me->core = snap->threads[i].core;
-                me->mask = snap->threads[i].mask;
-                me->cancel = snap->threads[i].cancel;
-                if (!snap->threads[i].closed && me->handle >= 0x1001 && me->handle - 0x1000 < MAX_H) {
-                    g_h[me->handle - 0x1000].type = O_THREAD;
-                    g_h[me->handle - 0x1000].obj = me;
-                }
-                if (snap->threads[i].cur_core >= 0 && snap->threads[i].cur_core < NCORE && !g_core_owner[snap->threads[i].cur_core]) {
-                    me->cur_core = snap->threads[i].cur_core;
-                    g_core_owner[me->cur_core] = me;
-                }
-                break;
+        if (caller_snap) {
+            int ci = (int)(caller_snap - snap->threads);
+            if (ci >= 0 && ci < snap->n_threads) matched_snap[ci] = 1;
+            me->id = caller_snap->id;
+            me->handle = caller_snap->handle;
+            me->entry = caller_snap->entry;
+            me->arg = caller_snap->arg;
+            me->stack_top = caller_snap->stack_top;
+            me->prio = caller_snap->prio;
+            me->core = caller_snap->core;
+            me->mask = caller_snap->mask;
+            me->cancel = caller_snap->cancel;
+            if (!caller_snap->closed && me->handle >= 0x1001 && me->handle - 0x1000 < MAX_H) {
+                g_h[me->handle - 0x1000].type = O_THREAD;
+                g_h[me->handle - 0x1000].obj = me;
+            }
+            if (caller_snap->cur_core >= 0 && caller_snap->cur_core < NCORE && !g_core_owner[caller_snap->cur_core]) {
+                me->cur_core = caller_snap->cur_core;
+                g_core_owner[me->cur_core] = me;
             }
         }
     }
 
-    /* 3. Respawn any guest thread that exited after the snapshot was taken */
+    /* 3. Respawn any guest thread not matched to an existing thread (exited post-save or cold-boot!) */
     thr_t *spawned[128]; int n_spawned = 0;
     for (int i = 0; i < snap->n_threads; i++) {
+        if (matched_snap[i]) continue;
         const dm_ss_thr_snap_t *s = &snap->threads[i];
-        if (s->mode == DM_SS_THR_CALLER || (me && s->id == me->id)) continue;
-        int found = 0;
-        for (thr_t *t = g_all; t; t = t->all) {
-            if (!t->exited && t->id == s->id) { found = 1; break; }
+        if (s == caller_snap || s->mode == DM_SS_THR_CALLER) continue;
+
+        if (s->mode == DM_SS_THR_EXITED) {
+            /* Recreate exited-but-unclosed thread handle so WaitThread / WaitSynchronization / CloseHandle succeed */
+            if (!s->closed && s->handle >= 0x1001 && s->handle - 0x1000 < MAX_H) {
+                thr_t *nt = calloc(1, sizeof *nt);
+                pthread_cond_init(&nt->cv, NULL);
+                pthread_cond_init(&nt->pcv, NULL);
+                nt->cur_core = -1;
+                nt->handle = s->handle; nt->id = s->id;
+                nt->entry = s->entry; nt->arg = s->arg; nt->stack_top = s->stack_top;
+                nt->prio = s->prio; nt->core = s->core; nt->mask = s->mask;
+                nt->started = s->started; nt->exited = 1; nt->closed = 0;
+                g_h[s->handle - 0x1000].type = O_THREAD;
+                g_h[s->handle - 0x1000].obj = nt;
+                nt->all = g_all; g_all = nt;
+            }
+            continue;
         }
-        if (found) continue;
 
         thr_t *nt = calloc(1, sizeof *nt);
         pthread_cond_init(&nt->cv, NULL);
@@ -1445,19 +1623,16 @@ int dm_thr_ss_restore_world(const dm_ss_world_t *snap) {
         nt->refs = 1;   /* dropped on resume_world */
         dm_ss_thr_snap_t *copy = malloc(sizeof *copy);
         *copy = *s;
-        copy->tls_copy = NULL; copy->tlr_copy = NULL;
-        if (s->tls_copy && s->tls_len) {
-            copy->tls_copy = malloc(s->tls_len);
-            if (copy->tls_copy) memcpy(copy->tls_copy, s->tls_copy, s->tls_len);
-        }
-        if (s->tlr_copy && s->tlr_len) {
-            copy->tlr_copy = malloc(s->tlr_len);
-            if (copy->tlr_copy) memcpy(copy->tlr_copy, s->tlr_copy, s->tlr_len);
-        }
+        ss_reloc_thr_snap(copy, saved_img_lo, saved_img_hi, img_delta);
         nt->ss_restore = copy;
         if (s->mode == DM_SS_THR_UNSTARTED) nt->ss_action = 4;
         else if (s->mode == DM_SS_THR_SVC_WAIT) nt->ss_action = 3;
         else nt->ss_action = 2;
+        nt->ss_wait_armed = (nt->ss_action == 3) ? 0 : 1;
+        if (nt->ss_action == 2 && s->cur_core >= 0 && s->cur_core < NCORE && !g_core_owner[s->cur_core]) {
+            nt->cur_core = s->cur_core;
+            g_core_owner[s->cur_core] = nt;
+        }
         if (!s->closed && s->handle >= 0x1001 && s->handle - 0x1000 < MAX_H) {
             g_h[s->handle - 0x1000].type = O_THREAD;
             g_h[s->handle - 0x1000].obj = nt;
@@ -1472,6 +1647,7 @@ int dm_thr_ss_restore_world(const dm_ss_world_t *snap) {
         }
         pthread_attr_destroy(&a);
     }
+    free(matched_snap);
 
     /* Wait for respawned threads to park at the barrier before resume_world releases everyone */
     for (int i = 0; i < n_spawned; i++) {
@@ -1486,8 +1662,48 @@ void dm_thr_ss_resume_world(void) {
     thr_t *me = g_keythr ? pthread_getspecific(g_keythr) : NULL;
     pthread_mutex_lock(&G);
     atomic_store_explicit(&g_ss_world_stopped, 0, memory_order_release);
+
+    /* Phase 1: Wake SVC_WAIT (3), UNSTARTED (4), and KILL (1) threads first so every
+       restored waiter re-links into g_wait before any guest thread can signal/unlock it. */
+    int n_waiters = 0;
     for (thr_t *t = g_all; t; ) {
         thr_t *next = t->all;
+        t->ss_woken_p1 = 0;
+        if (t != me && (t->ss_action == 1 || t->ss_action == 3 || t->ss_action == 4)) {
+            if (t->ss_action == 3) n_waiters++;
+            t->ss_woken_p1 = 1;
+            int had_ref = atomic_load(&t->pause_req) || t->ss_parked || t->ss_action;
+            atomic_store_explicit(&t->pause_req, 0, memory_order_release);
+            atomic_fetch_and_explicit(&t->svc_state, ~2, memory_order_release);
+            t->paused = 0;
+            pthread_cond_broadcast(&t->pcv);
+            pthread_cond_broadcast(&t->cv);
+            if (had_ref && t->refs > 0) thr_put(t);
+        }
+        t = next;
+    }
+
+    if (n_waiters > 0) {
+        uint64_t t0 = now_ns();
+        for (;;) {
+            int pending = 0;
+            for (thr_t *t = g_all; t; t = t->all) {
+                if (t == me || t->exited) continue;
+                if (t->ss_woken_p1 && !t->ss_wait_armed) pending++;
+            }
+            if (!pending || now_ns() - t0 > 500000000ull) break;
+            struct timespec dl;
+            clock_gettime(CLOCK_REALTIME, &dl);
+            dl.tv_nsec += 500000;
+            if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
+            pthread_cond_timedwait(&g_ss_cv, &G, &dl);
+        }
+    }
+
+    /* Phase 2: Release all remaining guest threads (ss_action == 0 or 2). */
+    for (thr_t *t = g_all; t; ) {
+        thr_t *next = t->all;
+        if (t->ss_woken_p1) { t->ss_woken_p1 = 0; t = next; continue; }
         if (t != me) {
             int had_ref = atomic_load(&t->pause_req) || t->ss_parked || t->ss_action;
             atomic_store_explicit(&t->pause_req, 0, memory_order_release);
@@ -1507,14 +1723,10 @@ void dm_thr_ss_resume_world(void) {
 
 void dm_thr_ss_free_world(dm_ss_world_t *w) {
     if (!w) return;
-    if (w->threads) {
-        for (int i = 0; i < w->n_threads; i++) {
-            free(w->threads[i].tls_copy);
-            free(w->threads[i].tlr_copy);
-        }
-        free(w->threads);
-    }
+    free(w->threads);
     free(w->events);
     free(w->se_list);
+    free(w->sessions);
+    free(w->tmems);
     memset(w, 0, sizeof *w);
 }

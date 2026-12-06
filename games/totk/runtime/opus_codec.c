@@ -37,13 +37,23 @@ static int codec_trace(void) {
     const char *v = getenv("TOTK_CODEC_TRACE");
     return v && *v && strcmp(v, "0");
 }
+static unsigned initialize(void *guest, int rate, int channels, void *work, size_t size, int option);
 static Decoder *acquire(const void *guest) {
     pthread_mutex_lock(&lock);
     Decoder *d = decoders;
     while (d && d->guest != guest) d = d->next;
     if (d) pthread_mutex_lock(&d->use_lock);
     pthread_mutex_unlock(&lock);
-    if (!d) runtime_fail("unknown hardware Opus decoder");
+    if (!d) {
+        fprintf(stderr, "[totk-ss] opus: lazily recreating decoder for %p after cold-boot restore\n", guest);
+        initialize((void *)guest, 48000, 2, NULL, (size_t)opus_decoder_get_size(2) + 0x1000, 0);
+        pthread_mutex_lock(&lock);
+        d = decoders;
+        while (d && d->guest != guest) d = d->next;
+        if (d) pthread_mutex_lock(&d->use_lock);
+        pthread_mutex_unlock(&lock);
+        if (!d) runtime_fail("unknown hardware Opus decoder");
+    }
     return d;
 }
 static void release(Decoder *d) { pthread_mutex_unlock(&d->use_lock); }
@@ -100,7 +110,7 @@ static void finalize(void *guest) {
     Decoder **slot = &decoders;
     while (*slot && (*slot)->guest != guest) slot = &(*slot)->next;
     Decoder *d = *slot;
-    if (!d) { pthread_mutex_unlock(&lock); runtime_fail("unknown hardware Opus decoder"); }
+    if (!d) { pthread_mutex_unlock(&lock); return; }
     pthread_mutex_lock(&d->use_lock);
     *slot = d->next; decoder_count--; decoder_finalized++;
     if (codec_trace()) decoder_stats("finalize");
@@ -143,4 +153,40 @@ void *runtime_codec_override(const char *name) {
     };
     for (size_t i = 0; i < sizeof map / sizeof *map; i++) if (!strcmp(name, map[i].name)) return map[i].fn;
     return NULL;
+}
+
+typedef struct { uint64_t guest; int32_t rate, channels; } ss_opus_rec_t;
+int dm_opus_ss_save(uint8_t **buf_out, size_t *len_out) {
+    if (buf_out) *buf_out = NULL;
+    if (len_out) *len_out = 0;
+    pthread_mutex_lock(&lock);
+    uint32_t n = 0;
+    for (Decoder *d = decoders; d; d = d->next) n++;
+    size_t sz = 4 + (size_t)n * sizeof(ss_opus_rec_t);
+    uint8_t *buf = malloc(sz);
+    if (buf) {
+        memcpy(buf, &n, 4);
+        ss_opus_rec_t *recs = (ss_opus_rec_t *)(buf + 4);
+        uint32_t i = 0;
+        for (Decoder *d = decoders; d && i < n; d = d->next, i++) {
+            recs[i].guest = (uint64_t)(uintptr_t)d->guest;
+            recs[i].rate = d->rate;
+            recs[i].channels = d->channels;
+        }
+        *buf_out = buf; *len_out = sz;
+    }
+    pthread_mutex_unlock(&lock);
+    return buf != NULL;
+}
+int dm_opus_ss_restore(const uint8_t *buf, size_t len) {
+    if (!buf || len < 4) return 1;
+    uint32_t n = 0;
+    memcpy(&n, buf, 4);
+    if (4 + (size_t)n * sizeof(ss_opus_rec_t) > len) return 0;
+    const ss_opus_rec_t *recs = (const ss_opus_rec_t *)(buf + 4);
+    for (uint32_t i = 0; i < n; i++) {
+        if (!recs[i].guest || !valid_format(recs[i].rate, recs[i].channels)) continue;
+        initialize((void *)(uintptr_t)recs[i].guest, recs[i].rate, recs[i].channels, NULL, work_size(recs[i].rate, recs[i].channels, 0), 0);
+    }
+    return 1;
 }

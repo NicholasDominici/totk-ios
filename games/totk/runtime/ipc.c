@@ -208,3 +208,16 @@ int runtime_ipc_svc(unsigned num, uint64_t *r) {
     default: return 0;
     }
 }
+
+/* Save-state cold-boot IPC session recreation (sm:, audren:u, IAudioDevice, IAudioRenderer). */
+__attribute__((weak)) void *dm_audio_ss_recreate_session(const char *name) { (void)name; return NULL; }
+void *dm_ipc_ss_recreate_session(const char *name) {
+    if (!name || !*name) return NULL;
+    if (!strcmp(name, "sm:")) return session_new("sm:", sm, NULL, NULL);
+    pthread_mutex_lock(&registry);
+    const Service *found = NULL;
+    for (unsigned i = 0; i < nservices; i++) if (!strcmp(services[i].name, name)) { found = &services[i]; break; }
+    pthread_mutex_unlock(&registry);
+    if (found) return session_new(found->name, found->handler, found->open ? found->open() : NULL, found->close);
+    return dm_audio_ss_recreate_session(name);
+}

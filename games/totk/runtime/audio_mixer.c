@@ -52,6 +52,8 @@ typedef struct Mixer {
 } Mixer;
 
 static _Atomic float device_volume = 1.0f;
+static _Atomic int g_audio_ss_mute;
+void dm_audio_mixer_ss_mute(int on) { atomic_store_explicit(&g_audio_ss_mute, on ? 1 : 0, memory_order_seq_cst); }
 static unsigned audio_revision(const AudioRenderer *r) { unsigned byte=r->revision>>24;return byte>='0'?byte-'0':0; }
 static void report_once(Mixer *m, unsigned bit, const char *msg, int value) {
     if (m->reported & (1u << bit)) return;
@@ -109,6 +111,7 @@ static int prefill_blocks(void) {   // read once before the device starts (audio
 static OSStatus pull(void *ctx, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *ts, UInt32 bus, UInt32 frames, AudioBufferList *io) {
     (void)flags; (void)ts; (void)bus;
     Mixer *m = ctx; float *out = io->mBuffers[0].mData;
+    if (atomic_load_explicit(&g_audio_ss_mute, memory_order_acquire)) { memset(out, 0, (size_t)frames * 2 * sizeof(float)); return noErr; }
     atomic_fetch_add(&m->callback_frames,frames);
     unsigned epoch=atomic_load_explicit(&m->stop_epoch,memory_order_acquire);
     uint64_t rd = atomic_load(&m->rd), wr = atomic_load_explicit(&m->wr, memory_order_acquire), have = wr - rd;

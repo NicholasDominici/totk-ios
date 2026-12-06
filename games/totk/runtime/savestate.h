@@ -108,8 +108,14 @@ void dm_clock_ss_restore(const dm_ss_clock_state_t *st);
 typedef struct dm_ss_mem_span {
     uintptr_t base;
     size_t size;
-    uint32_t kind;                /* 1=mod_data, 2=heap, 3=stack, 4=alias */
+    uint32_t kind;                /* 1=mod_data, 2=heap, 3=stack, 4=alias, 6=main_stack, 7=tls_arena, 8=vpool */
 } dm_ss_mem_span_t;
+
+typedef struct dm_ss_mod_rec {
+    char name[16];
+    uint64_t base;
+    uint64_t size;
+} dm_ss_mod_rec_t;
 
 typedef struct dm_ss_svc_state {
     size_t heap_size;
@@ -123,11 +129,33 @@ typedef struct dm_ss_svc_state {
 } dm_ss_svc_state_t;
 
 int runtime_module_ss_enum_spans(dm_ss_mem_span_t *out, int max_spans);
+uint32_t runtime_ss_get_modules(dm_ss_mod_rec_t *out, uint32_t max_mods);
+void loader_reapply_host_relocs(void);
 int runtime_thread_env_buffers(void **tls_out, size_t *tls_len_out, void **tlr_out, size_t *tlr_len_out);
 int dm_svc_ss_enum_spans(dm_ss_mem_span_t *out, int max_spans);
 int dm_svc_ss_save(dm_ss_svc_state_t *out);
 int dm_svc_ss_restore(const dm_ss_svc_state_t *st);
 void dm_svc_ss_free(dm_ss_svc_state_t *st);
+uintptr_t dm_svc_as_base(void);
+size_t dm_svc_as_size(void);
+uintptr_t dm_svc_alias_base(void);
+size_t dm_svc_alias_size(void);
+void *dm_svc_main_stack_top(void);
+uintptr_t dm_svc_main_stack_base(void);
+int dm_guest_as_contains(uintptr_t addr);
+
+/* Fixed TLS/TLR + UserExc arena helpers (loader.c) */
+void *dm_tls_user_exc_addr(void);
+uintptr_t dm_tls_arena_base(void);
+void dm_tls_arena_range(uintptr_t *base, size_t *committed_bytes);
+void dm_tls_ss_reconcile(const uintptr_t *tls_addrs, const uintptr_t *tlr_addrs, int count);
+void dm_tls_ss_adopt_current(uintptr_t tls_addr, uintptr_t tlr_addr);
+void dm_tls_ss_disown_current(void);
+void runtime_thread_init_bare(void);
+
+/* Host HLE stack helpers (hle_stack.c) */
+uintptr_t dm_hle_stack_current_top(void);
+uintptr_t dm_hle_stack_ensure(void);
 
 /* Thread & Horizon kernel handle snapshot/restore (threads.c) */
 enum {
@@ -136,6 +164,7 @@ enum {
     DM_SS_THR_SVC_WAIT = 2,       /* blocked inside Horizon SVC wait (wkind 1..4 or sleep) */
     DM_SS_THR_CALLER = 3,         /* the calling thread itself (restored via caller_ctx) */
     DM_SS_THR_UNSTARTED = 4,      /* created via CreateThread, StartThread not yet called */
+    DM_SS_THR_EXITED = 5,         /* already exited via ExitThread, handle still open for WaitThread/CloseHandle */
 };
 
 typedef struct dm_ss_thr_snap {
@@ -157,10 +186,6 @@ typedef struct dm_ss_thr_snap {
     uint64_t svc_regs[102];       /* 816-byte gate.S frame (x0..x30, q0..q31, nzcv/fpsr/fpcr, guest_sp, hle_top) */
     int has_svc_regs;
     dm_cpu_ctx_t ctx;
-    void *tls_copy;               /* optional copy of ThreadEnvironment->tls (8192 bytes) */
-    size_t tls_len;
-    void *tlr_copy;               /* optional copy of ThreadEnvironment->tlr (0x200 bytes) */
-    size_t tlr_len;
 } dm_ss_thr_snap_t;
 
 typedef struct dm_ss_evt_snap {
@@ -172,9 +197,22 @@ typedef struct dm_ss_evt_snap {
 } dm_ss_evt_snap_t;
 
 typedef struct dm_ss_se_snap {
-    void *ev;
+    uint64_t ev;
     uint32_t wh;
+    uint32_t _pad;
 } dm_ss_se_snap_t;
+
+typedef struct dm_ss_ipc_sess_snap {
+    uint32_t handle;
+    char name[32];
+} dm_ss_ipc_sess_snap_t;
+
+typedef struct dm_ss_ipc_tmem_snap {
+    uint32_t handle;
+    uint32_t perm;
+    uint64_t addr;
+    uint64_t size;
+} dm_ss_ipc_tmem_snap_t;
 
 typedef struct dm_ss_world {
     uint64_t next_id;
@@ -185,26 +223,49 @@ typedef struct dm_ss_world {
     dm_ss_evt_snap_t *events;
     int n_se;
     dm_ss_se_snap_t *se_list;
+    int n_sessions;
+    dm_ss_ipc_sess_snap_t *sessions;
+    int n_tmems;
+    dm_ss_ipc_tmem_snap_t *tmems;
 } dm_ss_world_t;
 
 void thr_svc_enter(uint64_t *regs, uint64_t pc);
 void thr_svc_leave(void);
 int dm_thr_ss_stop_world(dm_ss_world_t *out);
-int dm_thr_ss_restore_world(const dm_ss_world_t *snap);
+int dm_thr_ss_restore_world(const dm_ss_world_t *snap, uint64_t saved_img_lo, uint64_t saved_img_hi, int64_t img_delta);
 void dm_thr_ss_resume_world(void);
 void dm_thr_ss_free_world(dm_ss_world_t *w);
 
-/* Filesystem save-dir APFS snapshot/restore (fs_host.c) */
+/* Filesystem save-dir APFS snapshot/restore & mount/fd/RomFS state (fs_host.c, romfs.c) */
 int dm_fs_ss_save(const char *slot_dir);
 int dm_fs_ss_restore(const char *slot_dir);
+int dm_fs_ss_save_state(uint8_t **buf_out, size_t *len_out);
+int dm_fs_ss_restore_mounts(const uint8_t *buf, size_t len);
+int dm_fs_ss_restore_fds(const uint8_t *buf, size_t len);
+int dm_romfs_ss_save(uint8_t **buf_out, size_t *len_out);
+int dm_romfs_ss_restore(const uint8_t *buf, size_t len);
+
+/* Audio / Opus / VI vsync hooks (weak defaults in savestate.c for minimal tests) */
+void dm_audio_ss_pause(int on);
+int dm_audio_ss_save(uint8_t **buf_out, size_t *len_out);
+int dm_audio_ss_restore(const uint8_t *buf, size_t len);
+int dm_opus_ss_save(uint8_t **buf_out, size_t *len_out);
+int dm_opus_ss_restore(const uint8_t *buf, size_t len);
+uint64_t dm_vi_ss_get_vsync(void);
+void dm_vi_ss_set_vsync(uint64_t ev);
 
 /* NVN / Metal GPU state snapshot/restore (nvn_savestate.m; weak no-ops in host-only unit tests) */
 typedef struct dm_ss_gpu dm_ss_gpu_t;
 void dm_nvn_ss_drain(void);
 dm_ss_gpu_t *dm_nvn_ss_capture(uint32_t *tex_count_out, uint64_t *raw_bytes_out, uint64_t *comp_bytes_out);
-int dm_nvn_ss_restore(const dm_ss_gpu_t *gpu);
+int dm_nvn_ss_restore(const dm_ss_gpu_t *gpu, int is_cold_boot, uint64_t saved_img_lo, uint64_t saved_img_hi, int64_t img_delta);
+int dm_nvn_ss_serialize(const dm_ss_gpu_t *gpu, uint8_t **out_buf, size_t *out_len);
+dm_ss_gpu_t *dm_nvn_ss_deserialize(const uint8_t *buf, size_t len);
 void dm_nvn_ss_free(dm_ss_gpu_t *gpu);
 int dm_nvn_ss_capture_thumb(const char *path_jpg);
+
+/* Test helper: drop in-RAM cache for a slot so the next load exercises cold-boot disk reload from state.bin */
+void dm_ss_evict_ram_for_test(int slot);
 
 #ifdef __cplusplus
 }

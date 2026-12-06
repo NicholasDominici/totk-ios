@@ -206,6 +206,10 @@ static NSString *ssRelativeTime(uint64_t tsUnix) {
     }
 }
 
+- (CGAffineTransform)restingTransform {
+    return _gamepadFocused ? CGAffineTransformMakeScale(1.04, 1.04) : CGAffineTransformIdentity;
+}
+
 - (void)setGamepadFocused:(BOOL)gamepadFocused {
     [self setGamepadFocused:gamepadFocused animated:NO];
 }
@@ -369,6 +373,11 @@ static void totk_ss_ios_bridge_cb(int slot, int is_load, int ok, const char *msg
     CFTimeInterval _navNextTime;
     CFTimeInterval _aDownTime;
     BOOL _aHoldFired;
+
+    /* Save / load transition animation state */
+    BOOL _hasLoadOrigin;
+    CGPoint _loadOriginInWindow;
+    UIImage *_loadPreviewImage;
 }
 
 - (instancetype)init {
@@ -876,6 +885,227 @@ static void totk_ss_ios_bridge_cb(int slot, int is_load, int ok, const char *msg
     [self.view setNeedsLayout];
 }
 
+static CALayer *totk_ss_find_metal_layer(CALayer *layer) {
+    if (!layer) return nil;
+    if ([layer isKindOfClass:[CAMetalLayer class]] && layer.bounds.size.width > 1.0 && layer.bounds.size.height > 1.0) {
+        return layer;
+    }
+    for (CALayer *sub in layer.sublayers) {
+        CALayer *hit = totk_ss_find_metal_layer(sub);
+        if (hit) return hit;
+    }
+    return nil;
+}
+
+- (CGRect)gameViewportRectInView:(UIView *)targetView {
+    UIWindow *win = self.view.window;
+    CALayer *ml = win ? totk_ss_find_metal_layer(win.rootViewController.view.layer) : nil;
+    if (ml && targetView) {
+        CGRect r = [targetView.layer convertRect:ml.bounds fromLayer:ml];
+        if (!CGRectIsEmpty(r) && !CGRectIsInfinite(r) && r.size.width > 40.0 && r.size.height > 40.0) {
+            return r;
+        }
+    }
+    return targetView ? targetView.bounds : self.view.bounds;
+}
+
+- (TOTKSaveSlotCard *)cardForSlot:(int)slot {
+    for (TOTKSaveSlotCard *card in _cards) {
+        if (card.info.slot == slot) return card;
+    }
+    return nil;
+}
+
+/* Apple-screenshot-style capture animation: crisp shutter flash over the live game viewport,
+ * brief lifted-frame beat, then spring swoop directly into the saved slot card in the bottom strip. */
+- (void)playSaveScreenshotAnimationForSlot:(int)slot {
+    TOTKSaveSlotCard *destCard = [self cardForSlot:slot];
+    if (!destCard) return;
+    [self.view layoutIfNeeded];
+
+    CGRect gameRect = [self gameViewportRectInView:self.view];
+    CGRect destRect = [self.view convertRect:destCard.bounds fromView:destCard];
+    UIImage *thumb = destCard.info.thumb_path[0] ? [UIImage imageWithContentsOfFile:@(destCard.info.thumb_path)] : nil;
+
+    /* 1. Crisp shutter flash confined to the live game viewport */
+    UIView *flash = [[UIView alloc] initWithFrame:gameRect];
+    flash.backgroundColor = UIColor.whiteColor;
+    flash.alpha = 0.85;
+    flash.userInteractionEnabled = NO;
+    [self.view addSubview:flash];
+    [UIView animateWithDuration:0.20 delay:0.0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+        flash.alpha = 0.0;
+    } completion:^(BOOL finished) {
+        (void)finished;
+        [flash removeFromSuperview];
+    }];
+
+    /* 2. Floating screenshot card that pops inward (Apple screenshot lift) and swoops into the slot */
+    UIView *flyWrap = [[UIView alloc] initWithFrame:gameRect];
+    flyWrap.userInteractionEnabled = NO;
+    flyWrap.backgroundColor = UIColor.clearColor;
+    flyWrap.layer.shadowColor = UIColor.blackColor.CGColor;
+    flyWrap.layer.shadowOpacity = 0.0f;
+    flyWrap.layer.shadowRadius = 18.0;
+    flyWrap.layer.shadowOffset = CGSizeMake(0, 8);
+
+    UIImageView *flyImg = [[UIImageView alloc] initWithFrame:flyWrap.bounds];
+    flyImg.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    flyImg.contentMode = UIViewContentModeScaleAspectFill;
+    flyImg.clipsToBounds = YES;
+    flyImg.image = thumb;
+    flyImg.backgroundColor = [UIColor colorWithWhite:0.10 alpha:1.0];
+    flyImg.layer.cornerRadius = 0.0;
+    flyImg.layer.cornerCurve = kCACornerCurveContinuous;
+    flyImg.layer.borderColor = UIColor.whiteColor.CGColor;
+    flyImg.layer.borderWidth = 3.5;
+    [flyWrap addSubview:flyImg];
+    [self.view addSubview:flyWrap];
+
+    /* Hold the destination card invisible until the swooping screenshot lands in it */
+    destCard.alpha = 0.0;
+
+    CGFloat insetX = MIN(18.0, gameRect.size.width * 0.04);
+    CGFloat insetY = MIN(18.0, gameRect.size.height * 0.04);
+    CGRect liftedRect = CGRectInset(gameRect, insetX, insetY);
+
+    [UIView animateWithDuration:0.13 delay:0.0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+        flyWrap.frame = liftedRect;
+        flyWrap.layer.shadowOpacity = 0.42f;
+        flyImg.layer.cornerRadius = 18.0;
+    } completion:^(BOOL f1) {
+        (void)f1;
+        [UIView animateWithDuration:0.42
+                              delay:0.03
+             usingSpringWithDamping:0.84
+              initialSpringVelocity:0.35
+                            options:UIViewAnimationOptionCurveEaseInOut
+                         animations:^{
+            flyWrap.frame = destRect;
+            flyWrap.layer.shadowRadius = 12.0;
+            flyWrap.layer.shadowOffset = CGSizeMake(0, 6);
+            flyImg.layer.cornerRadius = 14.0;
+            flyImg.layer.borderWidth = 1.0;
+            flyImg.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.24].CGColor;
+        } completion:^(BOOL f2) {
+            (void)f2;
+            destCard.alpha = 1.0;
+            [flyWrap removeFromSuperview];
+            CGAffineTransform rest = [destCard restingTransform];
+            destCard.transform = CGAffineTransformScale(rest, 1.035, 1.035);
+            [UIView animateWithDuration:0.18
+                                  delay:0.0
+                 usingSpringWithDamping:0.75
+                  initialSpringVelocity:0.0
+                                options:UIViewAnimationOptionAllowUserInteraction
+                             animations:^{
+                destCard.transform = rest;
+            } completion:nil];
+        }];
+    }];
+}
+
+/* Subtle full-screen ripple wave + soft visual shift into the newly restored game state.
+ * Hosted directly on the UIWindow so it flows smoothly across the entire screen as the strip dismisses. */
+- (void)playLoadRippleAnimation {
+    UIWindow *win = self.view.window;
+    if (!win) return;
+
+    CGRect winBounds = win.bounds;
+    CGRect gameRect = [self gameViewportRectInView:win];
+    CGPoint origin = _hasLoadOrigin ? _loadOriginInWindow : CGPointMake(CGRectGetMidX(gameRect), CGRectGetMidY(gameRect));
+    UIImage *previewImg = _loadPreviewImage;
+    _hasLoadOrigin = NO;
+    _loadPreviewImage = nil;
+
+    UIView *fxHost = [[UIView alloc] initWithFrame:winBounds];
+    fxHost.userInteractionEnabled = NO;
+    fxHost.backgroundColor = UIColor.clearColor;
+    fxHost.clipsToBounds = YES;
+    [win addSubview:fxHost];
+
+    CGFloat dx = MAX(origin.x, winBounds.size.width - origin.x);
+    CGFloat dy = MAX(origin.y, winBounds.size.height - origin.y);
+    CGFloat maxR = hypot(dx, dy) * 1.12;
+    CAMediaTimingFunction *easeOut = [CAMediaTimingFunction functionWithControlPoints:0.16f :1.0f :0.30f :1.0f];
+
+    if (previewImg) {
+        UIImageView *veil = [[UIImageView alloc] initWithFrame:gameRect];
+        veil.contentMode = UIViewContentModeScaleAspectFill;
+        veil.clipsToBounds = YES;
+        veil.image = previewImg;
+        veil.alpha = 0.58;
+        veil.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(1.032, 1.032), CGAffineTransformMakeTranslation(0, 6.0));
+        [fxHost addSubview:veil];
+
+        UIView *shimmer = [[UIView alloc] initWithFrame:gameRect];
+        shimmer.backgroundColor = [UIColor colorWithRed:0.86 green:0.95 blue:1.0 alpha:0.14];
+        shimmer.alpha = 1.0;
+        [fxHost addSubview:shimmer];
+
+        [UIView animateWithDuration:0.40 delay:0.0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+            veil.transform = CGAffineTransformIdentity;
+            veil.alpha = 0.0;
+            shimmer.alpha = 0.0;
+        } completion:^(BOOL finished) {
+            (void)finished;
+            [veil removeFromSuperview];
+            [shimmer removeFromSuperview];
+        }];
+    }
+
+    void (^spawnRing)(CFTimeInterval, CFTimeInterval, CGFloat, CGFloat, CGFloat, UIColor *) =
+        ^(CFTimeInterval delay, CFTimeInterval dur, CGFloat startW, CGFloat endW, CGFloat peakAlpha, UIColor *tint) {
+        CAShapeLayer *ring = [CAShapeLayer layer];
+        ring.frame = winBounds;
+        ring.fillColor = UIColor.clearColor.CGColor;
+        ring.strokeColor = tint.CGColor;
+        ring.lineWidth = startW;
+        ring.opacity = 0.0f;
+        ring.shadowColor = tint.CGColor;
+        ring.shadowOpacity = 0.55f;
+        ring.shadowRadius = 14.0;
+        ring.shadowOffset = CGSizeZero;
+
+        CGRect r0 = CGRectMake(origin.x - 16.0, origin.y - 16.0, 32.0, 32.0);
+        CGRect r1 = CGRectMake(origin.x - maxR, origin.y - maxR, maxR * 2.0, maxR * 2.0);
+        CGPathRef p0 = [UIBezierPath bezierPathWithOvalInRect:r0].CGPath;
+        CGPathRef p1 = [UIBezierPath bezierPathWithOvalInRect:r1].CGPath;
+        ring.path = p1;
+        [fxHost.layer addSublayer:ring];
+
+        CFTimeInterval begin = CACurrentMediaTime() + delay;
+
+        CABasicAnimation *pathAnim = [CABasicAnimation animationWithKeyPath:@"path"];
+        pathAnim.fromValue = (__bridge id)p0;
+        pathAnim.toValue = (__bridge id)p1;
+
+        CABasicAnimation *widthAnim = [CABasicAnimation animationWithKeyPath:@"lineWidth"];
+        widthAnim.fromValue = @(startW);
+        widthAnim.toValue = @(endW);
+
+        CAKeyframeAnimation *opAnim = [CAKeyframeAnimation animationWithKeyPath:@"opacity"];
+        opAnim.values = @[@(0.0), @(peakAlpha), @(peakAlpha * 0.65), @(0.0)];
+        opAnim.keyTimes = @[@(0.0), @(0.14), @(0.55), @(1.0)];
+
+        CAAnimationGroup *grp = [CAAnimationGroup animation];
+        grp.animations = @[pathAnim, widthAnim, opAnim];
+        grp.duration = dur;
+        grp.beginTime = begin;
+        grp.timingFunction = easeOut;
+        grp.fillMode = kCAFillModeBoth;
+        grp.removedOnCompletion = NO;
+        [ring addAnimation:grp forKey:@"ssRipple"];
+    };
+
+    spawnRing(0.00, 0.58, 30.0, 2.0, 0.36, [UIColor colorWithRed:0.88 green:0.96 blue:1.0 alpha:1.0]);
+    spawnRing(0.08, 0.56, 14.0, 1.0, 0.22, UIColor.whiteColor);
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.70 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [fxHost removeFromSuperview];
+    });
+}
+
 - (void)saveSlot:(int)slot {
     if (_busySlot >= 0) return;
     _busySlot = slot;
@@ -884,13 +1114,18 @@ static void totk_ss_ios_bridge_cb(int slot, int is_load, int ok, const char *msg
 
     __weak TOTKSaveStatesOverlayController *weakSelf = self;
     TOTKSSCallbackBlock cb = ^(int s, int isLoad, int ok, NSString *msg) {
-        (void)s; (void)isLoad;
+        (void)isLoad;
         TOTKSaveStatesOverlayController *strongSelf = weakSelf;
         if (!strongSelf) return;
         strongSelf->_busySlot = -1;
         [strongSelf setStatus:(ok ? nil : msg) error:!ok];
         [strongSelf reloadStrip];
-        [[UINotificationFeedbackGenerator new] notificationOccurred:(ok ? UINotificationFeedbackTypeSuccess : UINotificationFeedbackTypeError)];
+        if (ok) {
+            [strongSelf playSaveScreenshotAnimationForSlot:s];
+            [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
+        } else {
+            [[UINotificationFeedbackGenerator new] notificationOccurred:UINotificationFeedbackTypeError];
+        }
     };
     void *ptr = (__bridge_retained void *)[cb copy];
     if (!dm_ss_request_save(slot, totk_ss_ios_bridge_cb, ptr)) {
@@ -903,6 +1138,16 @@ static void totk_ss_ios_bridge_cb(int slot, int is_load, int ok, const char *msg
 
 - (void)loadSlot:(int)slot {
     if (_busySlot >= 0) return;
+    TOTKSaveSlotCard *srcCard = [self cardForSlot:slot];
+    UIWindow *win = self.view.window;
+    if (srcCard && win) {
+        _loadOriginInWindow = [win convertPoint:CGPointMake(CGRectGetMidX(srcCard.bounds), CGRectGetMidY(srcCard.bounds)) fromView:srcCard];
+        _hasLoadOrigin = YES;
+        _loadPreviewImage = srcCard.info.thumb_path[0] ? [UIImage imageWithContentsOfFile:@(srcCard.info.thumb_path)] : nil;
+    } else {
+        _hasLoadOrigin = NO;
+        _loadPreviewImage = nil;
+    }
     _busySlot = slot;
     [self setStatus:nil error:NO];
     [self reloadStrip];
@@ -916,8 +1161,11 @@ static void totk_ss_ios_bridge_cb(int slot, int is_load, int ok, const char *msg
         strongSelf->_busySlot = -1;
         if (ok) {
             [[UINotificationFeedbackGenerator new] notificationOccurred:UINotificationFeedbackTypeSuccess];
+            [strongSelf playLoadRippleAnimation];
             [strongSelf handleDismiss];
         } else {
+            strongSelf->_hasLoadOrigin = NO;
+            strongSelf->_loadPreviewImage = nil;
             [strongSelf setStatus:msg error:YES];
             [strongSelf reloadStrip];
             [[UINotificationFeedbackGenerator new] notificationOccurred:UINotificationFeedbackTypeError];
@@ -927,7 +1175,9 @@ static void totk_ss_ios_bridge_cb(int slot, int is_load, int ok, const char *msg
     if (!dm_ss_request_load(slot, totk_ss_ios_bridge_cb, ptr)) {
         CFRelease(ptr);
         _busySlot = -1;
-        [self setStatus:@"Saved in an earlier session" error:YES];
+        _hasLoadOrigin = NO;
+        _loadPreviewImage = nil;
+        [self setStatus:@"Slot unavailable" error:YES];
         [self reloadStrip];
     }
 }

@@ -292,10 +292,68 @@ unsigned runtime_romfs_entry_type(int *out,const char *path) {
 int runtime_romfs_owns(const char *path) {size_t n=strlen(mount_name);return n&&path&&!strncmp(path,mount_name,n)&&path[n]==':';}
 int runtime_romfs_handle(uint64_t h) {return h>0x100000000ULL&&h<0x100000000ULL+NH;}
 unsigned runtime_romfs_read_options(uint64_t *out,uint64_t h,int64_t off,void *buf,uint64_t size) {return runtime_romfs_read(out,h,off,buf,size);}
-void *runtime_fs_override(const char *name) {
- static const struct{const char *name;void *fn;} map[]={
- {"_ZN2nn2fs8MountRomEPKcPvm",mount_rom},{"_ZN2nn2fs22QueryMountRomCacheSizeEPm",cache_size}};
- for(size_t i=0;i<sizeof(map)/sizeof(map[0]);i++)if(!strcmp(name,map[i].name))return map[i].fn;return runtime_fs_host_override(name);
+ void *runtime_fs_override(const char *name) {
+  static const struct{const char *name;void *fn;} map[]={
+  {"_ZN2nn2fs8MountRomEPKcPvm",mount_rom},{"_ZN2nn2fs22QueryMountRomCacheSizeEPm",cache_size}};
+  for(size_t i=0;i<sizeof(map)/sizeof(map[0]);i++)if(!strcmp(name,map[i].name))return map[i].fn;return runtime_fs_host_override(name);
+ }
+
+typedef struct { uint32_t slot; uint32_t ovl; uint64_t file_idx; } ss_romfs_h_t;
+int dm_romfs_ss_save(uint8_t **buf_out, size_t *len_out) {
+ if (buf_out) *buf_out = NULL;
+ if (len_out) *len_out = 0;
+ pthread_mutex_lock(&lock);
+ uint32_t n = 0;
+ for (unsigned j = 1; j < NH; j++) if (handles[j]) n++;
+ size_t tot = 36 + (size_t)n * sizeof(ss_romfs_h_t);
+ uint8_t *buf = malloc(tot);
+ if (buf) {
+  memset(buf, 0, 36);
+  strlcpy((char *)buf, mount_name, 32);
+  memcpy(buf + 32, &n, 4);
+  ss_romfs_h_t *recs = (ss_romfs_h_t *)(buf + 36);
+  uint32_t k = 0;
+  for (unsigned j = 1; j < NH && k < n; j++) {
+   if (!handles[j]) continue;
+   recs[k].slot = j;
+   recs[k].ovl = handle_ovl[j];
+   recs[k].file_idx = handles[j];
+   k++;
+  }
+  *buf_out = buf; *len_out = tot;
+ }
+ pthread_mutex_unlock(&lock);
+ return buf != NULL;
+}
+int dm_romfs_ss_restore(const uint8_t *buf, size_t len) {
+ if (!buf || len < 36) return 1;
+ uint32_t n = 0;
+ memcpy(&n, buf + 32, 4);
+ if (36 + (size_t)n * sizeof(ss_romfs_h_t) > len) return 0;
+ if (buf[0]) runtime_fs_init();
+ const ss_romfs_h_t *recs = (const ss_romfs_h_t *)(buf + 36);
+ pthread_mutex_lock(&lock);
+ if (buf[0]) strlcpy(mount_name, (const char *)buf, sizeof mount_name);
+ for (unsigned j = 1; j < NH; j++) {
+  if (handle_ovl[j] && handle_fd[j] >= 0) close(handle_fd[j]);
+  handles[j] = 0; handle_ovl[j] = 0; handle_fd[j] = -1;
+ }
+ for (uint32_t k = 0; k < n; k++) {
+  uint32_t j = recs[k].slot;
+  if (j < 1 || j >= NH) continue;
+  uint32_t ov = recs[k].ovl;
+  int fd = -1;
+  if (ov >= 1 && ov <= noverlay) {
+   fd = open(overlays[ov - 1].path, O_RDONLY | O_CLOEXEC);
+  } else {
+   ov = 0;
+  }
+  handles[j] = recs[k].file_idx;
+  handle_ovl[j] = ov;
+  handle_fd[j] = fd;
+ }
+ pthread_mutex_unlock(&lock);
+ return 1;
 }
 void runtime_fs_probe(void) {
  runtime_fs_init();need(mount_rom("rom",NULL,0)==0,"mount RomFS");unsigned count=0;uint8_t buffer[257];uint64_t sum=0;

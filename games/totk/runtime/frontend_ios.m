@@ -186,6 +186,17 @@ static uint32_t vi_vsync(void *ev,void *display){
  if(!ev||display!=&displayIdentity)return 0xf601;hle_bind_system_event(ev,1);
  pthread_mutex_lock(&vsyncLock);if(vsyncCount>=16)runtime_fail("VI display event limit");vsyncEvents[vsyncCount++]=ev;pthread_mutex_unlock(&vsyncLock);return 0;
 }
+uint64_t dm_vi_ss_get_vsync(void){
+ pthread_mutex_lock(&vsyncLock);
+ uint64_t r=vsyncCount?(uint64_t)(uintptr_t)vsyncEvents[0]:0;
+ pthread_mutex_unlock(&vsyncLock);
+ return r;
+}
+void dm_vi_ss_set_vsync(uint64_t ev){
+ pthread_mutex_lock(&vsyncLock);
+ if(ev){vsyncEvents[0]=(void *)(uintptr_t)ev;if(vsyncCount==0)vsyncCount=1;}
+ pthread_mutex_unlock(&vsyncLock);
+}
 void *runtime_front_override(const char *name){
  static const struct{const char *name;void *fn;} entries[]={
  {"_ZN2nn2vi10InitializeEv",vi_initialize},{"_ZN2nn2vi18OpenDefaultDisplayEPPNS0_7DisplayE",vi_open},

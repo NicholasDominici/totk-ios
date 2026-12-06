@@ -38,14 +38,15 @@ static uint64_t alias_requested(void){const char *e=getenv("TOTK_ALIAS_GIB");uin
 static uint64_t alias_size(void){if(!alias_len)alias_len=alias_requested();return alias_len;}
 #define ALIAS_SIZE alias_size()
 #define LOW_SEARCH_FROM 0x300000000ULL
+#define STACK_OFF 0x10000000ULL
+#define STACK_SIZE 0x10000000ULL
+#define HEAP_OFF (STACK_OFF+STACK_SIZE+0x10000000ULL)
+#define HEAP_CAP (4ULL<<30)   /* 1.4.3 sets a 2.2 GiB heap during nninitStartup */
 #if TARGET_OS_IPHONE
 #define LOW_SIZE (HEAP_OFF+HEAP_CAP)   /* iOS: no slack after the heap cap; address space is scarce */
 #else
 #define LOW_SIZE (6ULL<<30)
 #endif
-#define STACK_OFF 0x10000000ULL
-#define STACK_SIZE 0x10000000ULL
-#define HEAP_OFF (STACK_OFF+STACK_SIZE+0x10000000ULL)
 static uint8_t *alias_space,*low_space,*heap;
 static size_t heap_size;
 static unsigned char alias_pages[ALIAS_SIZE_MAX/4096];
@@ -55,9 +56,47 @@ static unsigned char alias_pages[ALIAS_SIZE_MAX/4096];
    iPhone, where the app may use about 4 GB in total, memory the game maps but never touches must stay unbacked. */
 static unsigned char alias_stale[ALIAS_SIZE_MAX/4096];
 static uint64_t alias_bytes;
-static uint8_t user_exception_context[0x1000] __attribute__((aligned(0x1000)));
+
+/* Fixed-address 8 MiB main-thread stack (0x7240000000) with a 16 KiB PROT_NONE guard page below it.
+   Keeping main thread off the host pthread stack guarantees its stack frames are captured/restored
+   bit-for-bit on same-session Load State AND sit at the exact same virtual address across cold boots. */
+#define MAIN_STACK_SZ (8u << 20)
+#define MAIN_STACK_GUARD 16384u
+static uint8_t *g_main_stack;
+
+void *dm_svc_main_stack_top(void) {
+ if (!g_main_stack) {
+  static const uintptr_t hints[] = { 0x7240000000ULL, 0x7340000000ULL, 0x160000000ULL };
+  size_t total = MAIN_STACK_GUARD + MAIN_STACK_SZ;
+  uint8_t *got = MAP_FAILED;
+  for (size_t i = 0; i < sizeof(hints) / sizeof(hints[0]); i++) {
+   vm_address_t req = (vm_address_t)(hints[i] - MAIN_STACK_GUARD);
+   if (vm_allocate(mach_task_self(), &req, total, VM_FLAGS_FIXED) == KERN_SUCCESS) {
+    got = (uint8_t *)req;
+    break;
+   }
+  }
+  if (got == MAP_FAILED) got = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (got == MAP_FAILED) runtime_fail("reserve guest main stack");
+  mprotect(got, MAIN_STACK_GUARD, PROT_NONE);
+  g_main_stack = got + MAIN_STACK_GUARD;
+  fprintf(stderr, "[totk] guest main stack %p +%#x\n", g_main_stack, MAIN_STACK_SZ);
+ }
+ return g_main_stack + MAIN_STACK_SZ - 64;
+}
+uintptr_t dm_svc_main_stack_base(void) { return (uintptr_t)g_main_stack; }
+uintptr_t dm_svc_as_base(void) { return (uintptr_t)low_space; }
+size_t dm_svc_as_size(void) { return low_space ? (size_t)LOW_SIZE : 0; }
+uintptr_t dm_svc_alias_base(void) { return (uintptr_t)alias_space; }
+size_t dm_svc_alias_size(void) { return alias_space ? (size_t)alias_len : 0; }
+
+int dm_guest_as_contains(uintptr_t a) {
+ if (low_space && a >= (uintptr_t)low_space && a - (uintptr_t)low_space < LOW_SIZE) return 1;
+ if (alias_space && alias_len && a >= (uintptr_t)alias_space && a - (uintptr_t)alias_space < alias_len) return 1;
+ if (g_main_stack && a >= (uintptr_t)g_main_stack && a - (uintptr_t)g_main_stack < MAIN_STACK_SZ) return 1;
+ return 0;
+}
 #define SYSTEM_RESOURCE_BUDGET (32ULL<<20)
-#define HEAP_CAP (4ULL<<30)   /* 1.4.3 sets a 2.2 GiB heap during nninitStartup */
 #define APP_POOL app_pool()
 static uint64_t app_pool(void){static uint64_t v;if(!v){const char *e=getenv("TOTK_APP_POOL");uint64_t extra=(runtime_output_res_extra_bytes()+0x1fffff)&~0x1fffffULL;
  v=e?strtoull(e,NULL,0):0xcd500000ULL+extra;if(!e&&extra)fprintf(stderr,"[totk] application pool %#llx: +%llu MiB for the true-2K texture heaps (TOTK_OUTPUT_RES)\n",(unsigned long long)v,(unsigned long long)(extra>>20));}return v;}
@@ -94,29 +133,60 @@ static uint8_t *reserve_in_gap(uint64_t size,int log){
 static void memory_init(void) {
  if(alias_space)return;
 #if TARGET_OS_IPHONE
- /* iOS: stack+heap and the alias region go side by side in one reservation (ASLR_SIZE spans both), placed in the lowest
-    free gap that holds them. The free space depends on the device, so the alias region shrinks from the requested size
-    to ALIAS_MIN_GIB before giving up (logging the free gaps); TOTK_ALIAS_GIB pins one size. */
- uint64_t want=alias_requested(),least=getenv("TOTK_ALIAS_GIB")?want:(ALIAS_MIN_GIB<<30);
- for(uint64_t a=want;a>=least&&!low_space;a-=1ULL<<30)if((low_space=reserve_in_gap(LOW_SIZE+a,0)))alias_len=a;
- if(!low_space){reserve_in_gap(UINT64_MAX,1);runtime_fail("reserve guest stack, heap and alias regions");}
- alias_space=low_space+LOW_SIZE;
-#else
- alias_space=reserve_fixed(ALIAS_SPACE_AT,ALIAS_SIZE);
- if(alias_space)for(uint64_t at=LOW_SEARCH_FROM;at+LOW_SIZE<=ALIAS_SPACE_AT&&!low_space;at+=1ULL<<30)low_space=reserve_fixed(at,LOW_SIZE);
- if(!low_space){
-  /* macOS 27: the shared cache fills 0x1_8000_0000..0xF_C000_0000 and the system reserves ~24 GiB at a random place in
-     0x70_0000_0000..2^39, so neither fixed region fits. As on iOS, put stack+heap and the alias region side by side in one
-     free hole, shrinking the alias region (the game uses < 3 GiB of it) until it fits. TOTK_ALIAS_GIB pins one size. */
-  if(alias_space)mach_vm_deallocate(mach_task_self(),(mach_vm_address_t)(uintptr_t)alias_space,ALIAS_SIZE);
-  uint64_t want=alias_requested(),least=getenv("TOTK_ALIAS_GIB")?want:(8ULL<<30);
-  for(uint64_t g=want;!low_space;g-=4ULL<<30){
-   for(uint64_t at=LOW_SEARCH_FROM;at+LOW_SIZE+g<=GUEST_ADDRESS_LIMIT&&!low_space;at+=1ULL<<30)
-    if((low_space=reserve_fixed(at,LOW_SIZE+g)))alias_len=g;
-   if(g<least+(4ULL<<30))break;
+ /* Try deterministic fixed virtual addresses first (0x7000000000 for stack+heap, 0x7400000000 for alias)
+    so guest heap/stack/alias addresses stay identical across launches for cross-session save state resume.
+    Leaves 0x7200000000..0x73FFFFFFFF open for fixed guest modules, main stack, TLS arena, NVN cmd arena, and vpools. */
+ {
+  uint64_t want=alias_requested(),least=getenv("TOTK_ALIAS_GIB")?want:(ALIAS_MIN_GIB<<30);
+  uint8_t *fl=reserve_fixed(0x7000000000ULL,LOW_SIZE);
+  if(fl){
+   for(uint64_t a=want;a>=least&&!alias_space;a-=1ULL<<30){
+    if(0x7400000000ULL+a<=GUEST_ADDRESS_LIMIT && (alias_space=reserve_fixed(0x7400000000ULL,a))){
+     low_space=fl; alias_len=a;
+    }
+   }
+   if(!low_space)mach_vm_deallocate(mach_task_self(),(mach_vm_address_t)(uintptr_t)fl,LOW_SIZE);
   }
-  if(!low_space)runtime_fail(getenv("TOTK_ALIAS_GIB")?"reserve guest stack, heap and the TOTK_ALIAS_GIB alias region below 2^39":"reserve guest stack, heap and alias regions below 2^39");
+ }
+ if(!low_space){
+  /* Fallback for devices without extended virtual addressing: side-by-side in lowest free gap. */
+  uint64_t want=alias_requested(),least=getenv("TOTK_ALIAS_GIB")?want:(ALIAS_MIN_GIB<<30);
+  for(uint64_t a=want;a>=least&&!low_space;a-=1ULL<<30)if((low_space=reserve_in_gap(LOW_SIZE+a,0)))alias_len=a;
+  if(!low_space){reserve_in_gap(UINT64_MAX,1);runtime_fail("reserve guest stack, heap and alias regions");}
   alias_space=low_space+LOW_SIZE;
+ }
+#else
+ /* macOS: try deterministic fixed layout first (low_space at 0x7000000000, alias_space at 0x7400000000 up to 48 GiB)
+    matching iOS so cold-boot save states see bit-identical virtual addresses. */
+ if(!getenv("TOTK_ALIAS_GIB") || alias_requested()<=(48ULL<<30)){
+  uint64_t want=alias_requested();
+  if(want>(48ULL<<30))want=48ULL<<30;
+  uint64_t least=getenv("TOTK_ALIAS_GIB")?want:(8ULL<<30);
+  uint8_t *fl=reserve_fixed(0x7000000000ULL,LOW_SIZE);
+  if(fl){
+   for(uint64_t a=want;a>=least&&!alias_space;a-=4ULL<<30){
+    if(0x7400000000ULL+a<=GUEST_ADDRESS_LIMIT && (alias_space=reserve_fixed(0x7400000000ULL,a))){
+     low_space=fl; alias_len=a;
+    }
+    if(a<least+(4ULL<<30))break;
+   }
+   if(!low_space)mach_vm_deallocate(mach_task_self(),(mach_vm_address_t)(uintptr_t)fl,LOW_SIZE);
+  }
+ }
+ if(!low_space){
+  alias_space=reserve_fixed(ALIAS_SPACE_AT,ALIAS_SIZE);
+  if(alias_space)for(uint64_t at=LOW_SEARCH_FROM;at+LOW_SIZE<=ALIAS_SPACE_AT&&!low_space;at+=1ULL<<30)low_space=reserve_fixed(at,LOW_SIZE);
+  if(!low_space){
+   if(alias_space)mach_vm_deallocate(mach_task_self(),(mach_vm_address_t)(uintptr_t)alias_space,ALIAS_SIZE);
+   uint64_t want=alias_requested(),least=getenv("TOTK_ALIAS_GIB")?want:(8ULL<<30);
+   for(uint64_t g=want;!low_space;g-=4ULL<<30){
+    for(uint64_t at=LOW_SEARCH_FROM;at+LOW_SIZE+g<=GUEST_ADDRESS_LIMIT&&!low_space;at+=1ULL<<30)
+     if((low_space=reserve_fixed(at,LOW_SIZE+g)))alias_len=g;
+    if(g<least+(4ULL<<30))break;
+   }
+   if(!low_space)runtime_fail(getenv("TOTK_ALIAS_GIB")?"reserve guest stack, heap and the TOTK_ALIAS_GIB alias region below 2^39":"reserve guest stack, heap and alias regions below 2^39");
+   alias_space=low_space+LOW_SIZE;
+  }
  }
 #endif
  heap=low_space+HEAP_OFF;
@@ -329,7 +399,8 @@ uint64_t runtime_svc(unsigned num,uint64_t *r,const char *module,uint64_t offset
   case 12:value=ASLR_START;break;case 13:value=ASLR_SIZE;break;
   case 14:value=STACK_START;break;case 15:value=STACK_SIZE;break;
   case 16:value=SYSTEM_RESOURCE_BUDGET;break;case 17:value=sizeof(stack_maps)+sizeof(alias_pages);break;case 18:value=0x0100f2c0115b6000ULL;break;
-  case 20:value=(uintptr_t)user_exception_context;break;   /* UserExceptionContextAddress: SDK stores e.g. the dying-message region at +0x1c0 */case 23:value=1;break;
+  case 20:value=(uintptr_t)dm_tls_user_exc_addr();break;   /* UserExceptionContextAddress in fixed TLS arena so address is identical across cold boots */
+  case 23:value=1;break;
   /* AliasRegionExtraSize (18.0.0+): our alias reservation contains no
    * kernel-owned extension outside the range reported by ids 2 and 3. */
   case 28:value=0;break;
@@ -344,12 +415,13 @@ uint64_t runtime_svc(unsigned num,uint64_t *r,const char *module,uint64_t offset
  case 0x06: {
   uint64_t addr=r[2],base=addr&~0xfffULL,size=0x1000;unsigned state=0,perm=0,attr=0;
   uintptr_t top=(uintptr_t)pthread_get_stackaddr_np(pthread_self());size_t stack=pthread_get_stacksize_np(pthread_self());
-  if(addr>=top-stack&&addr<top){base=top-stack;size=stack;state=0xb;perm=3;}
+  if(g_main_stack && addr>=(uintptr_t)g_main_stack && addr<(uintptr_t)g_main_stack+MAIN_STACK_SZ){base=(uintptr_t)g_main_stack;size=MAIN_STACK_SZ;state=0xb;perm=3;}
+  else if(addr>=top-stack&&addr<top){base=top-stack;size=stack;state=0xb;perm=3;}
   else if(addr>=(uintptr_t)heap&&addr<(uintptr_t)heap+heap_size){base=(uintptr_t)heap;size=heap_size;state=5;perm=3;}
   else if(addr>=(uintptr_t)low_space&&addr<(uintptr_t)low_space+LOW_SIZE){base=(uintptr_t)low_space;size=LOW_SIZE;if(addr<(uintptr_t)heap){size=(uintptr_t)heap-base;}else{base=(uintptr_t)heap+heap_size;size=(uintptr_t)low_space+LOW_SIZE-base;}}
+  else if(runtime_module_query(addr,&base,&size,&state,&perm,&attr)){}
   else if(addr>=(uintptr_t)low_space+LOW_SIZE&&addr<ALIAS_START){base=(uintptr_t)low_space+LOW_SIZE;size=ALIAS_START-base;state=0x10;perm=0;}   /* host-owned: Inaccessible */
   else if(!addr){base=0;size=ASLR_START;state=0;perm=0;}
-  else if(runtime_module_query(addr,&base,&size,&state,&perm,&attr)){}
   else {state=3;perm=5;}
   pthread_mutex_lock(&memory_lock);
   if(addr>=ALIAS_START&&addr<ALIAS_START+ALIAS_SIZE){
@@ -440,6 +512,26 @@ int dm_svc_ss_enum_spans(dm_ss_mem_span_t *out, int max_spans) {
    }
   }
   if (in_run) ss_emit_carved(out, &cnt, max_spans, ALIAS_START + run_lo * 0x4000ULL, ALIAS_START + host_pages * 0x4000ULL, 4);
+ }
+ /* Fixed-address guest main-thread stack (0x7240000000; mincore skips untouched pages) */
+ if (g_main_stack && cnt < max_spans) {
+  out[cnt++] = (dm_ss_mem_span_t){ (uintptr_t)g_main_stack, MAIN_STACK_SZ, 6 };
+ }
+ /* Fixed-address guest TLS/TLR + UserExc arena (0x7250000000; only up to high-water slot) */
+ {
+  uintptr_t tb = 0; size_t tsz = 0;
+  dm_tls_arena_range(&tb, &tsz);
+  if (tb && tsz && cnt < max_spans) {
+   out[cnt++] = (dm_ss_mem_span_t){ tb, tsz, 7 };
+  }
+ }
+ /* Host-owned CPU_NO_ACCESS physical NVN pools (totk_vpool.c) */
+ {
+  __attribute__((weak)) extern int totk_vpool_ss_enum_spans(dm_ss_mem_span_t *out, int max_spans);
+  if (totk_vpool_ss_enum_spans && cnt < max_spans) {
+   int nv = totk_vpool_ss_enum_spans(out + cnt, max_spans - cnt);
+   if (nv > 0) cnt += nv;
+  }
  }
  pthread_mutex_unlock(&memory_lock);
  return cnt;

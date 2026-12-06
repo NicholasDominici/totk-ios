@@ -5,6 +5,7 @@
    prints the functions called since tracing began, most called first. 2026-10-17 this is how a hang with every thread idle is narrowed to the last
    host call the game made (the game over "retry" that never reloads). */
 #include "runtime.h"
+#include "savestate.h"
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -12,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #define HLE_THUNKS 4096
 #define HLE_THUNK_BYTES 16
@@ -101,9 +103,34 @@ void runtime_hle_trace_set(int mode) {
     }
 }
 
+static pthread_key_t g_hle_top_key;
+static pthread_once_t g_hle_top_once = PTHREAD_ONCE_INIT;
+static void hle_top_key_init(void) { pthread_key_create(&g_hle_top_key, NULL); }
+
 /* Called on a guest thread's own host stack before it enters guest code; top must leave room for the caller's frame. */
 void runtime_hle_stack_set(uintptr_t top) {
+    uintptr_t aligned = top & ~(uintptr_t)15;
+    pthread_once(&g_hle_top_once, hle_top_key_init);
+    pthread_setspecific(g_hle_top_key, (void *)aligned);
     uintptr_t tp; __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(tp));
     if (!runtime_hle_tsd_off) runtime_fail("host-stack slot not initialised");
-    *(volatile uintptr_t *)(tp + runtime_hle_tsd_off) = top & ~(uintptr_t)15;
+    *(volatile uintptr_t *)(tp + runtime_hle_tsd_off) = aligned;
+}
+
+uintptr_t dm_hle_stack_current_top(void) {
+    pthread_once(&g_hle_top_once, hle_top_key_init);
+    return (uintptr_t)pthread_getspecific(g_hle_top_key);
+}
+
+#define HLE_FALLBACK_STACK_SZ (512u << 10)
+#define HLE_FALLBACK_GUARD 16384u
+uintptr_t dm_hle_stack_ensure(void) {
+    uintptr_t top = dm_hle_stack_current_top();
+    if (top) return top;
+    uint8_t *m = mmap(NULL, HLE_FALLBACK_STACK_SZ + HLE_FALLBACK_GUARD, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (m == MAP_FAILED) return 0;
+    mprotect(m, HLE_FALLBACK_GUARD, PROT_NONE);
+    top = ((uintptr_t)(m + HLE_FALLBACK_GUARD + HLE_FALLBACK_STACK_SZ)) & ~(uintptr_t)15;
+    pthread_setspecific(g_hle_top_key, (void *)top);
+    return top;
 }

@@ -44,7 +44,7 @@ enum { OPEN_READ = 1, OPEN_WRITE = 2, OPEN_APPEND = 4 };
 #define NDIRS 256
 
 typedef struct { int kind; char name[32]; char root[1024]; } Mount;
-typedef struct { int fd, mode, save; } File;   /* save: on a save-data mount (counts for runtime_fs_save_busy) */
+typedef struct { int fd, mode, save; char guest_path[1024]; } File;   /* save: on a save-data mount (counts for runtime_fs_save_busy) */
 typedef struct { DIR *dir; char path[1024]; int mode; } Dir;
 static Mount mounts[16];
 static File files[NFILES];
@@ -215,7 +215,9 @@ static unsigned open_file(uint64_t *out, const char *path, int mode) {
     runtime_autoload_save_file_opened(path);   /* TOTK_AUTOLOAD: a slot's caption.sav starts the presses, its progress.sav ends them */
     pthread_mutex_lock(&lock);
     for (int i = 0; i < NFILES; i++) if (files[i].fd <= 0) {
-        files[i] = (File){fd, mode, save_writer}; *out = FILE_BASE + (uint64_t)i; pthread_mutex_unlock(&lock);
+        files[i].fd = fd; files[i].mode = mode; files[i].save = save_writer;
+        strlcpy(files[i].guest_path, path ? path : "", sizeof files[i].guest_path);
+        *out = FILE_BASE + (uint64_t)i; pthread_mutex_unlock(&lock);
         if (save_writer) { atomic_fetch_add(&save_writers, 1); save_touched(); }
         return 0;
     }
@@ -262,7 +264,7 @@ static unsigned flush_file(uint64_t h) { int fd; if (!file_of(h, &fd, NULL)) ret
 static void close_file(uint64_t h) {
     if (runtime_romfs_handle(h)) { runtime_romfs_close(h); return; }
     if (!file_of(h, NULL, NULL)) runtime_fail("close invalid file handle");
-    pthread_mutex_lock(&lock); int fd = files[h - FILE_BASE].fd, save = files[h - FILE_BASE].save; files[h - FILE_BASE].fd = 0; pthread_mutex_unlock(&lock);
+    pthread_mutex_lock(&lock); int fd = files[h - FILE_BASE].fd, save = files[h - FILE_BASE].save; files[h - FILE_BASE].fd = 0; files[h - FILE_BASE].guest_path[0] = 0; pthread_mutex_unlock(&lock);
     close(fd);
     if (save) { save_touched(); atomic_fetch_sub(&save_writers, 1); }
 }
@@ -536,4 +538,110 @@ int dm_fs_ss_restore(const char *slot_dir) {
     pthread_mutex_unlock(&snapshot_lock);
 #endif
     return ok;
+}
+
+/* ---------- Save state mount table + open FileHandle serialization for cross-session resume ---------- */
+typedef struct {
+    int32_t kind;
+    char name[32];
+    char root[1024];
+} ss_fs_mnt_rec_t;
+
+typedef struct {
+    int32_t slot;
+    int32_t mode;
+    int32_t save;
+    char guest_path[1024];
+} ss_fs_fd_rec_t;
+
+int dm_fs_ss_save_state(uint8_t **buf_out, size_t *len_out) {
+    if (buf_out) *buf_out = NULL;
+    if (len_out) *len_out = 0;
+    pthread_mutex_lock(&lock);
+    ss_fs_mnt_rec_t mrecs[16];
+    uint32_t nm = 0;
+    for (int i = 0; i < 16; i++) {
+        if (!mounts[i].kind) continue;
+        memset(&mrecs[nm], 0, sizeof mrecs[nm]);
+        mrecs[nm].kind = mounts[i].kind;
+        strlcpy(mrecs[nm].name, mounts[i].name, sizeof mrecs[nm].name);
+        strlcpy(mrecs[nm].root, mounts[i].root, sizeof mrecs[nm].root);
+        nm++;
+    }
+    uint32_t nf = 0;
+    for (int i = 0; i < NFILES; i++) if (files[i].fd > 0 && files[i].guest_path[0]) nf++;
+    ss_fs_fd_rec_t *frecs = nf ? calloc(nf, sizeof *frecs) : NULL;
+    uint32_t fi = 0;
+    for (int i = 0; i < NFILES && fi < nf; i++) {
+        if (files[i].fd <= 0 || !files[i].guest_path[0]) continue;
+        frecs[fi].slot = i;
+        frecs[fi].mode = files[i].mode;
+        frecs[fi].save = files[i].save;
+        strlcpy(frecs[fi].guest_path, files[i].guest_path, sizeof frecs[fi].guest_path);
+        fi++;
+    }
+    pthread_mutex_unlock(&lock);
+
+    size_t tot = 8 + (size_t)nm * sizeof(ss_fs_mnt_rec_t) + (size_t)fi * sizeof(ss_fs_fd_rec_t);
+    uint8_t *buf = malloc(tot);
+    if (!buf) { free(frecs); return 0; }
+    memcpy(buf, &nm, 4);
+    memcpy(buf + 4, &fi, 4);
+    size_t off = 8;
+    if (nm) { memcpy(buf + off, mrecs, (size_t)nm * sizeof(ss_fs_mnt_rec_t)); off += (size_t)nm * sizeof(ss_fs_mnt_rec_t); }
+    if (fi) { memcpy(buf + off, frecs, (size_t)fi * sizeof(ss_fs_fd_rec_t)); off += (size_t)fi * sizeof(ss_fs_fd_rec_t); }
+    free(frecs);
+    *buf_out = buf; *len_out = off;
+    return 1;
+}
+
+int dm_fs_ss_restore_mounts(const uint8_t *buf, size_t len) {
+    if (!buf || len < 8) return 1;
+    uint32_t nm = 0, nf = 0;
+    memcpy(&nm, buf, 4); memcpy(&nf, buf + 4, 4);
+    if (nm > 16 || 8 + (size_t)nm * sizeof(ss_fs_mnt_rec_t) + (size_t)nf * sizeof(ss_fs_fd_rec_t) > len) return 0;
+    ready();
+    const ss_fs_mnt_rec_t *mrecs = (const ss_fs_mnt_rec_t *)(buf + 8);
+    for (uint32_t i = 0; i < nm; i++) {
+        int have = 0;
+        pthread_mutex_lock(&lock);
+        for (int j = 0; j < 16; j++) if (mounts[j].kind && !strcmp(mounts[j].name, mrecs[i].name)) { have = 1; break; }
+        pthread_mutex_unlock(&lock);
+        if (have) continue;
+        char dir[1100];
+        if (mrecs[i].kind == M_SAVE) strlcpy(dir, save_root, sizeof dir);
+        else if (mrecs[i].kind == M_TEMP) snprintf(dir, sizeof dir, "%s/temp", profile);
+        else strlcpy(dir, mrecs[i].root, sizeof dir);
+        mount_add(mrecs[i].name, mrecs[i].kind, dir);
+    }
+    return 1;
+}
+
+int dm_fs_ss_restore_fds(const uint8_t *buf, size_t len) {
+    if (!buf || len < 8) return 1;
+    uint32_t nm = 0, nf = 0;
+    memcpy(&nm, buf, 4); memcpy(&nf, buf + 4, 4);
+    if (nm > 16 || 8 + (size_t)nm * sizeof(ss_fs_mnt_rec_t) + (size_t)nf * sizeof(ss_fs_fd_rec_t) > len) return 0;
+    const ss_fs_fd_rec_t *frecs = (const ss_fs_fd_rec_t *)(buf + 8 + (size_t)nm * sizeof(ss_fs_mnt_rec_t));
+    for (uint32_t i = 0; i < nf; i++) {
+        int sl = frecs[i].slot;
+        if (sl < 0 || sl >= NFILES) continue;
+        pthread_mutex_lock(&lock);
+        int same = (files[sl].fd > 0 && files[sl].mode == frecs[i].mode && !strcmp(files[sl].guest_path, frecs[i].guest_path));
+        pthread_mutex_unlock(&lock);
+        if (same) continue;
+        char hp[1100];
+        if (host_path(frecs[i].guest_path, hp, sizeof hp) != 0) continue;
+        int oflags = ((frecs[i].mode & OPEN_WRITE) ? ((frecs[i].mode & OPEN_READ) ? O_RDWR : O_WRONLY) : O_RDONLY) | O_NOFOLLOW;
+        int fd = open(hp, oflags);
+        if (fd < 0) continue;
+        pthread_mutex_lock(&lock);
+        if (files[sl].fd > 0) close(files[sl].fd);
+        files[sl].fd = fd;
+        files[sl].mode = frecs[i].mode;
+        files[sl].save = frecs[i].save;
+        strlcpy(files[sl].guest_path, frecs[i].guest_path, sizeof files[sl].guest_path);
+        pthread_mutex_unlock(&lock);
+    }
+    return 1;
 }

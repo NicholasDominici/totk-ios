@@ -1,4 +1,5 @@
 #include <malloc/malloc.h>
+#include <compression.h>
 // NVN 接口层：接管 main 导入的 nvnBootstrapLoader，sdk 里的 NVN 驱动整块不执行。
 // 523 个 NVN 名字一律返回计数跳板（nvn_thunks.S），跳板再转到这里的实现：
 //   · 有语义的（设备 / 内存池 / 贴图与采样器 / 队列 / 窗口 / 同步 / 事件 / 命令缓冲内存）按 NVN 语义实现，对象是真的；
@@ -83,7 +84,8 @@ uint64_t nvn_unimpl_c(nvn_slot_t *slot, uint64_t x0, uint64_t x1, uint64_t x2) {
 #include "nvn_impl.h"
 
 static int g_log;
-uint64_t nvn_new_serial(void) { static _Atomic uint64_t n; return ++n; }
+static _Atomic uint64_t g_nvn_serial;
+uint64_t nvn_new_serial(void) { return atomic_fetch_add_explicit(&g_nvn_serial, 1, memory_order_relaxed) + 1; }
 static unsigned g_nsem;                          // 语义实现个数（nvn_init_slots 填） | Number of semantic implementations (filled by nvn_init_slots)
 #define OLOG(...) do { if (g_log) LOG("[nvn] " __VA_ARGS__); } while (0)
 
@@ -631,6 +633,132 @@ NVN(nvnQueueGetError, NVNqueueGetErrorResult, NVNqueue *q, NVNqueueErrorInfo *in
 NVN(nvnQueueFlush, void, NVNqueue *q) { (void)q; }
 NVN(nvnQueueFinish, void, NVNqueue *q) { NVN_BLOCKING(); (void)q; totk_tl(TL_FINISH_IN, 0, 0); x_drain(); mtl_finish(); totk_tl(TL_FINISH_OUT, 0, 0); }
 
+// ---------- Fixed-VA Command / Copy / Pin Arena (Save States deterministic pointers) ----------
+// NVNcommandHandle (cmd_copy), cmd_t->seg, and pin_t pointers are stored directly inside guest RAM
+// and inside recorded command lists. Backing them with a fixed-VA segregated free-list arena at
+// 0x7280000000 ensures every pointer remains valid across both same-session and cold-boot restores.
+#define CA_ARENA_SIZE (256ull << 20)
+#define CA_NCLS 21   /* block sizes: 32 B .. 32 MiB (payload = block - 16 B) */
+#define CA_MAGIC 0x4341524Eu
+typedef struct { uint32_t magic; uint32_t cls; uint64_t req_size; } ca_hdr_t;
+_Static_assert(sizeof(ca_hdr_t) == 16, "ca_hdr_t must keep 16-byte payload alignment");
+
+static pthread_mutex_t g_ca_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t *g_ca_base;
+static size_t g_ca_size;
+static size_t g_ca_bump;
+static uint64_t g_ca_free[CA_NCLS];
+
+static void ca_init_locked(void) {
+    if (g_ca_base) return;
+    static const vm_address_t prefs[] = { 0x7280000000ULL, 0x7290000000ULL, 0x168000000ULL };
+    for (size_t i = 0; i < sizeof(prefs) / sizeof(prefs[0]); i++) {
+        vm_address_t addr = prefs[i];
+        if (vm_allocate(mach_task_self(), &addr, CA_ARENA_SIZE, VM_FLAGS_FIXED) == KERN_SUCCESS) {
+            g_ca_base = (uint8_t *)(uintptr_t)addr;
+            g_ca_size = CA_ARENA_SIZE;
+            g_ca_bump = 16; /* offset 0 reserved as NULL free-list sentinel */
+            LOG("[nvn] fixed cmd/pin arena at %p (%zu MiB)", (void *)g_ca_base, g_ca_size >> 20);
+            return;
+        }
+    }
+    vm_address_t addr = 0;
+    if (vm_allocate(mach_task_self(), &addr, CA_ARENA_SIZE, VM_FLAGS_ANYWHERE) == KERN_SUCCESS) {
+        g_ca_base = (uint8_t *)(uintptr_t)addr;
+        g_ca_size = CA_ARENA_SIZE;
+        g_ca_bump = 16;
+        LOG("[nvn] cmd/pin arena (fallback) at %p (%zu MiB)", (void *)g_ca_base, g_ca_size >> 20);
+    }
+}
+
+static inline int ca_is_arena_ptr(const void *p) {
+    if (!p || !g_ca_base) return 0;
+    uintptr_t a = (uintptr_t)p, b = (uintptr_t)g_ca_base;
+    return a >= b + sizeof(ca_hdr_t) && a < b + g_ca_size;
+}
+
+static uint32_t ca_class_for(size_t req) {
+    size_t need = req + sizeof(ca_hdr_t);
+    for (uint32_t c = 0; c < CA_NCLS; c++) {
+        if (((size_t)1u << (5 + c)) >= need) return c;
+    }
+    return CA_NCLS;
+}
+
+static void *ca_alloc(size_t req) {
+    uint32_t cls = ca_class_for(req);
+    if (cls >= CA_NCLS) return malloc(req);
+    size_t bsz = (size_t)1u << (5 + cls);
+    pthread_mutex_lock(&g_ca_mu);
+    ca_init_locked();
+    if (!g_ca_base) { pthread_mutex_unlock(&g_ca_mu); return malloc(req); }
+    uint64_t off = g_ca_free[cls];
+    if (off) {
+        uint8_t *blk = g_ca_base + off;
+        uint64_t next_off = 0;
+        memcpy(&next_off, blk + sizeof(ca_hdr_t), sizeof(next_off));
+        g_ca_free[cls] = next_off;
+        ca_hdr_t *h = (ca_hdr_t *)blk;
+        h->magic = CA_MAGIC; h->cls = cls; h->req_size = req;
+        pthread_mutex_unlock(&g_ca_mu);
+        return blk + sizeof(ca_hdr_t);
+    }
+    size_t cur = (g_ca_bump + 15u) & ~(size_t)15u;
+    if (cur + bsz > g_ca_size) {
+        pthread_mutex_unlock(&g_ca_mu);
+        return malloc(req);
+    }
+    uint8_t *blk = g_ca_base + cur;
+    g_ca_bump = cur + bsz;
+    ca_hdr_t *h = (ca_hdr_t *)blk;
+    h->magic = CA_MAGIC; h->cls = cls; h->req_size = req;
+    pthread_mutex_unlock(&g_ca_mu);
+    return blk + sizeof(ca_hdr_t);
+}
+
+static void ca_free(void *ptr) {
+    if (!ptr) return;
+    if (!ca_is_arena_ptr(ptr)) { free(ptr); return; }
+    uint8_t *blk = (uint8_t *)ptr - sizeof(ca_hdr_t);
+    ca_hdr_t *h = (ca_hdr_t *)blk;
+    if (h->magic != CA_MAGIC || h->cls >= CA_NCLS) return;
+    uint32_t cls = h->cls;
+    pthread_mutex_lock(&g_ca_mu);
+    h->magic = 0;
+    uint64_t old_head = g_ca_free[cls];
+    memcpy(blk + sizeof(ca_hdr_t), &old_head, sizeof(old_head));
+    g_ca_free[cls] = (uint64_t)(blk - g_ca_base);
+    pthread_mutex_unlock(&g_ca_mu);
+}
+
+static size_t ca_usable_size(const void *ptr) {
+    if (!ptr) return 0;
+    if (!ca_is_arena_ptr(ptr)) return malloc_size(ptr);
+    const ca_hdr_t *h = (const ca_hdr_t *)((const uint8_t *)ptr - sizeof(ca_hdr_t));
+    if (h->magic != CA_MAGIC || h->cls >= CA_NCLS) return 0;
+    return ((size_t)1u << (5 + h->cls)) - sizeof(ca_hdr_t);
+}
+
+static void *ca_realloc(void *ptr, size_t new_req) {
+    if (!ptr) return ca_alloc(new_req);
+    if (!ca_is_arena_ptr(ptr)) return realloc(ptr, new_req);
+    ca_hdr_t *h = (ca_hdr_t *)((uint8_t *)ptr - sizeof(ca_hdr_t));
+    if (h->magic != CA_MAGIC || h->cls >= CA_NCLS) return NULL;
+    size_t old_cap = ((size_t)1u << (5 + h->cls)) - sizeof(ca_hdr_t);
+    uint32_t want_cls = ca_class_for(new_req);
+    if (new_req <= old_cap && (want_cls == h->cls || want_cls + 1 >= h->cls)) {
+        h->req_size = new_req;
+        return ptr;
+    }
+    void *np = ca_alloc(new_req);
+    if (!np) return NULL;
+    size_t copy_n = h->req_size < new_req ? (size_t)h->req_size : new_req;
+    if (copy_n > old_cap) copy_n = old_cap;
+    memcpy(np, ptr, copy_n);
+    ca_free(ptr);
+    return np;
+}
+
 // ---------- 命令缓冲：录进游戏的命令内存，提交时执行 CPU 可见副作用 ----------
 // ---------- Command buffer: record into the game's command memory, perform CPU-visible side effects at submit ----------
 #define CB(c) ((cmd_t *)(c))
@@ -639,7 +767,7 @@ NVN(nvnQueueFinish, void, NVNqueue *q) { NVN_BLOCKING(); (void)q; totk_tl(TL_FIN
 NVN(nvnCommandBufferInitialize, NVNboolean, NVNcommandBuffer *c, NVNdevice *d) {
     memset(c, 0, sizeof(cmd_t)); CB(c)->magic = MAGIC('C', 'M', 'D', 'B'); CB(c)->dev = d; CB(c)->inline_cur = ~0ull; CB(c)->inline_end = 0; return 1;
 }
-NVN(nvnCommandBufferFinalize, void, NVNcommandBuffer *c) { free(CB(c)->seg); CB(c)->seg = CB(c)->cur = CB(c)->end = NULL; CB(c)->magic = 0; }
+NVN(nvnCommandBufferFinalize, void, NVNcommandBuffer *c) { ca_free(CB(c)->seg); CB(c)->seg = CB(c)->cur = CB(c)->end = NULL; CB(c)->magic = 0; }
 NVN(nvnCommandBufferSetMemoryCallback, void, NVNcommandBuffer *c, PFNNVNCOMMANDBUFFERMEMORYCALLBACKPROC cb) { CB(c)->cb = cb; }
 NVN(nvnCommandBufferSetMemoryCallbackData, void, NVNcommandBuffer *c, void *d) { CB(c)->cb_data = d; }
 static uint8_t *align8(uint8_t *p) { return (uint8_t *)(((uintptr_t)p + 7) & ~(uintptr_t)7); }
@@ -671,7 +799,7 @@ static void cmd_reserve(cmd_t *o, size_t need) {
     size_t used = o->seg ? (size_t)(o->cur - o->seg) : 0;
     size_t cap = o->seg ? (size_t)(o->end - o->seg) : 0; if (!cap) cap = 64 << 10;
     while (used + need + OP_RESERVE > cap) cap *= 2;
-    uint8_t *b = realloc(o->seg, cap); if (!b) die("command recording buffer allocation (%zu bytes)", cap);
+    uint8_t *b = ca_realloc(o->seg, cap); if (!b) die("command recording buffer allocation (%zu bytes)", cap);
     o->seg = b; o->cur = b + used; o->end = b + cap;
 }
 
@@ -775,7 +903,7 @@ typedef struct { uint64_t magic; _Atomic uint64_t used_at; uint64_t made_at; uin
 static _Atomic uint64_t g_copy_bytes;   /* live recording-copy bytes (logged with the copy count) */
 static copy_prefix *copy_of(NVNcommandHandle h) { copy_prefix *c = (copy_prefix *)(uintptr_t)h - 1; return c; }
 static uint8_t *flatten_recording(const uint8_t *p) {
-    size_t n = sizeof(copy_prefix), cap = 4096; uint8_t *out = malloc(cap);
+    size_t n = sizeof(copy_prefix), cap = 4096; uint8_t *out = ca_alloc(cap);
     int bulk_ok = 1; uint32_t last_size = 0;
     if (!out) die("command copy allocation");
     for (;;) {
@@ -786,15 +914,15 @@ static uint8_t *flatten_recording(const uint8_t *p) {
         if (n == sizeof(copy_prefix)) { if (h.op != OP_BEGIN || h.size != 8) bulk_ok = 0; }
         else if (h.op == OP_BEGIN) bulk_ok = 0;
         else if (h.op != OP_END) last_size = h.size;
-        if (n + h.size > cap) { while (n + h.size > cap) cap *= 2; out = realloc(out, cap); if (!out) die("command copy allocation"); }
+        if (n + h.size > cap) { while (n + h.size > cap) cap *= 2; out = ca_realloc(out, cap); if (!out) die("command copy allocation"); }
         memcpy(out + n, p, h.size); n += h.size;
         if (h.op == OP_END) {
-            uint8_t *trimmed = realloc(out, n); if (trimmed) out = trimmed;
+            uint8_t *trimmed = ca_realloc(out, n); if (trimmed) out = trimmed;
             copy_prefix *c = (copy_prefix *)out; c->magic = COPY_MAGIC; c->used_at = 0; c->made_at = g_submits;
             size_t body = n >= sizeof(copy_prefix) + 16 ? n - sizeof(copy_prefix) - 16 : 0;
             c->body_bytes = bulk_ok && h.size == 8 && body <= UINT32_MAX ? (uint32_t)body : 0;
             c->last_size = c->body_bytes ? last_size : 0;
-            g_copy_bytes += malloc_size(out); return out + sizeof(copy_prefix);
+            g_copy_bytes += ca_usable_size(out); return out + sizeof(copy_prefix);
         }
         p += h.size;
     }
@@ -819,7 +947,7 @@ static void copy_drop(copy_bucket *b, uint32_t i, int by_token) {   /* g_copy_mu
     copy_prefix *pf = (copy_prefix *)(c->copy - sizeof(copy_prefix));
     if (cmdlog_env()) LOG("[cmd] free copy=%p%s", (void *)c->copy, by_token ? " (its mark in the control memory is gone)" : "");
     g_freed[g_nfreed++ % FREED_RING] = (typeof(g_freed[0])){(uintptr_t)c->copy, g_submits, c->stale_at, pf->used_at, pf->made_at, c->ctl_lo};
-    pf->magic = 0; g_copy_bytes -= malloc_size(pf); free(pf); b->v[i] = b->v[--b->n]; g_ncopies--;
+    pf->magic = 0; g_copy_bytes -= ca_usable_size(pf); ca_free(pf); b->v[i] = b->v[--b->n]; g_ncopies--;
     if (by_token) g_copy_drop_token++; else g_copy_drop_readd++;
     if (!b->n && !b->empty) { b->empty = 1; g_cbk_empty++; }
 }
@@ -1093,7 +1221,7 @@ static const tex_t *tex_pin(const NVNtexture *nt) {
     size_t j = pin_slot(t->serial, g_pin_cap);
     while (g_pin_tab[j] && g_pin_tab[j]->t.serial != t->serial) j = (j + 1) & (g_pin_cap - 1);
     if (!g_pin_tab[j]) {
-        pin_t *c = malloc(sizeof *c); if (!c) die("texture pin copy");
+        pin_t *c = ca_alloc(sizeof *c); if (!c) die("texture pin copy");
         c->t = *t; c->alive_sweep = g_pin_sweep_id; g_pin_tab[j] = c; g_pin_n++;
         ptrs_put(&g_pin_ptrs, c);   /* same capacity as the serial table, so it has room */
     }
@@ -1206,7 +1334,7 @@ static size_t pin_decide(uint64_t now, size_t *recent_out) {   /* g_pin_mu held;
         probe_delete(g_pin_ptrs.v, g_pin_ptrs.cap, j, home_ptr);
         if (g_pin_gone_n == g_pin_gone_cap) { g_pin_gone_cap = g_pin_gone_cap ? g_pin_gone_cap * 2 : 4096; g_pin_gone = realloc(g_pin_gone, g_pin_gone_cap * sizeof *g_pin_gone); if (!g_pin_gone) die("texture pin sweep list"); }
         g_pin_gone[g_pin_gone_n++] = p->t.serial;
-        g_pin_ptrs.n--; g_pin_n--; free(p);
+        g_pin_ptrs.n--; g_pin_n--; ca_free(p);
     }
     g_pin_freed += nf; g_pin_sweep_id++; *recent_out = recent;
     return nf;
@@ -2566,9 +2694,12 @@ static void present_exec(win_t *o, int idx, double period, const int crop[4], ui
     if (frame) mtl_set_frame(frame);
     gfx_leave();
 }
+static win_t *g_last_present_win;
+static void h_nvnQueuePresentTexture(NVNqueue *q, NVNwindow *w, int idx) __attribute__((no_stack_protector));
 NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     NVN_BLOCKING();
     (void)q; win_t *o = (win_t *)w; o->presents++;
+    g_last_present_win = o;
     // Capture the COMPLETED interval on its producer, exactly once. Replay can
     // lag behind while the producer starts another camera/HUD generation.
     TotkLiveSource source;
@@ -2723,4 +2854,279 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     prev_out = now_ns();
     totk_tl(TL_PRES_OUT, 0, 0);
     { __attribute__((weak)) extern void dm_ss_present_safepoint(void); if (dm_ss_present_safepoint) dm_ss_present_safepoint(); }
+}
+
+// ---------- Save States: NVN HLE state (fixed cmd/pin arena, copy table, pin table, live_mem) ----------
+#define HLE_SS_MAGIC 0x544E564Eu /* "NVNT" */
+#define HLE_SS_VER   1u
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint64_t serial;
+    uint64_t submits;
+    int32_t  depth_near_minus_w;
+    uint32_t pad0;
+    uint64_t last_present_win;
+    uint64_t ca_base;
+    uint64_t ca_bump;
+    uint64_t ca_free[CA_NCLS];
+    uint64_t ca_lz4_size;
+    uint32_t n_copies;
+    uint32_t n_pins;
+    uint32_t n_live_mem;
+    uint32_t pad1;
+    uint64_t pin_sweep_id;
+} hle_ss_hdr_t;
+
+void *dm_nvn_hle_ss_save(size_t *out_len) {
+    if (out_len) *out_len = 0;
+    x_drain();
+
+    pthread_mutex_lock(&g_copy_mu);
+    pthread_mutex_lock(&g_pin_mu);
+    pthread_mutex_lock(&g_live_mu);
+    pthread_mutex_lock(&g_ca_mu);
+
+    uint32_t n_copies = 0;
+    for (size_t i = 0; i < g_cbk_cap; i++)
+        if (g_cbk[i].used && !g_cbk[i].empty) n_copies += g_cbk[i].n;
+
+    uint32_t n_pins = 0;
+    for (size_t i = 0; i < g_pin_cap; i++)
+        if (g_pin_tab[i]) n_pins++;
+
+    uint32_t n_live = 0;
+    for (uint32_t i = 0; i < g_live_mem.cap; i++)
+        if (g_live_mem.vals[i]) n_live++;
+
+    uint8_t *ca_comp = NULL;
+    size_t ca_lz4_sz = 0;
+    size_t ca_raw = (g_ca_base && g_ca_bump > 0) ? g_ca_bump : 0;
+    if (ca_raw > 0) {
+        size_t cap = ca_raw + (ca_raw / 16) + 4096;
+        ca_comp = malloc(cap);
+        if (ca_comp) {
+            size_t csz = compression_encode_buffer(ca_comp, cap, g_ca_base, ca_raw, NULL, COMPRESSION_LZ4);
+            if (csz == 0 || csz >= ca_raw) {
+                memcpy(ca_comp, g_ca_base, ca_raw);
+                ca_lz4_sz = ca_raw;
+            } else {
+                ca_lz4_sz = csz;
+            }
+        }
+    }
+
+    size_t total = sizeof(hle_ss_hdr_t) + ca_lz4_sz
+                 + (size_t)n_copies * sizeof(cmd_copy)
+                 + (size_t)n_pins * sizeof(uint64_t)
+                 + (size_t)n_live * sizeof(tex_t);
+    uint8_t *buf = malloc(total);
+    if (!buf) {
+        free(ca_comp);
+        pthread_mutex_unlock(&g_ca_mu);
+        pthread_mutex_unlock(&g_live_mu);
+        pthread_mutex_unlock(&g_pin_mu);
+        pthread_mutex_unlock(&g_copy_mu);
+        return NULL;
+    }
+
+    hle_ss_hdr_t hdr;
+    memset(&hdr, 0, sizeof hdr);
+    hdr.magic = HLE_SS_MAGIC;
+    hdr.version = HLE_SS_VER;
+    hdr.serial = atomic_load_explicit(&g_nvn_serial, memory_order_relaxed);
+    hdr.submits = __atomic_load_n(&g_submits, __ATOMIC_RELAXED);
+    hdr.depth_near_minus_w = atomic_load_explicit(&g_depth_near_minus_w, memory_order_relaxed);
+    hdr.last_present_win = (uint64_t)(uintptr_t)g_last_present_win;
+    hdr.ca_base = (uint64_t)(uintptr_t)g_ca_base;
+    hdr.ca_bump = (uint64_t)ca_raw;
+    memcpy(hdr.ca_free, g_ca_free, sizeof g_ca_free);
+    hdr.ca_lz4_size = (uint64_t)ca_lz4_sz;
+    hdr.n_copies = n_copies;
+    hdr.n_pins = n_pins;
+    hdr.n_live_mem = n_live;
+    hdr.pin_sweep_id = g_pin_sweep_id;
+
+    uint8_t *p = buf;
+    memcpy(p, &hdr, sizeof hdr); p += sizeof hdr;
+    if (ca_lz4_sz && ca_comp) { memcpy(p, ca_comp, ca_lz4_sz); p += ca_lz4_sz; }
+    for (size_t i = 0; i < g_cbk_cap; i++) {
+        if (!g_cbk[i].used || g_cbk[i].empty) continue;
+        for (uint32_t j = 0; j < g_cbk[i].n; j++) {
+            memcpy(p, &g_cbk[i].v[j], sizeof(cmd_copy));
+            p += sizeof(cmd_copy);
+        }
+    }
+    for (size_t i = 0; i < g_pin_cap; i++) {
+        if (!g_pin_tab[i]) continue;
+        uint64_t addr = (uint64_t)(uintptr_t)g_pin_tab[i];
+        memcpy(p, &addr, sizeof addr);
+        p += sizeof addr;
+    }
+    for (uint32_t i = 0; i < g_live_mem.cap; i++) {
+        if (!g_live_mem.vals[i]) continue;
+        memcpy(p, g_live_mem.vals[i], sizeof(tex_t));
+        p += sizeof(tex_t);
+    }
+
+    free(ca_comp);
+    pthread_mutex_unlock(&g_ca_mu);
+    pthread_mutex_unlock(&g_live_mu);
+    pthread_mutex_unlock(&g_pin_mu);
+    pthread_mutex_unlock(&g_copy_mu);
+
+    if (out_len) *out_len = (size_t)(p - buf);
+    return buf;
+}
+
+int dm_nvn_hle_ss_restore(const void *buf, size_t len) {
+    if (!buf || len < sizeof(hle_ss_hdr_t)) return 0;
+    hle_ss_hdr_t hdr;
+    memcpy(&hdr, buf, sizeof hdr);
+    if (hdr.magic != HLE_SS_MAGIC || hdr.version != HLE_SS_VER) return 0;
+
+    size_t need = sizeof(hle_ss_hdr_t) + (size_t)hdr.ca_lz4_size
+                + (size_t)hdr.n_copies * sizeof(cmd_copy)
+                + (size_t)hdr.n_pins * sizeof(uint64_t)
+                + (size_t)hdr.n_live_mem * sizeof(tex_t);
+    if (len < need) return 0;
+
+    x_drain();
+    const uint8_t *p = (const uint8_t *)buf + sizeof(hle_ss_hdr_t);
+
+    pthread_mutex_lock(&g_copy_mu);
+    pthread_mutex_lock(&g_pin_mu);
+    pthread_mutex_lock(&g_live_mu);
+    pthread_mutex_lock(&g_ca_mu);
+
+    /* 1. Restore fixed cmd/pin arena bytes + free lists */
+    if (hdr.ca_base) {
+        ca_init_locked();
+        if (!g_ca_base || (uint64_t)(uintptr_t)g_ca_base != hdr.ca_base || hdr.ca_bump > g_ca_size) {
+            LOG("[nvn-ss] cmd/pin arena mismatch: have %p want %#llx bump %llu",
+                (void *)g_ca_base, (unsigned long long)hdr.ca_base, (unsigned long long)hdr.ca_bump);
+            pthread_mutex_unlock(&g_ca_mu);
+            pthread_mutex_unlock(&g_live_mu);
+            pthread_mutex_unlock(&g_pin_mu);
+            pthread_mutex_unlock(&g_copy_mu);
+            return 0;
+        }
+        size_t old_bump = g_ca_bump;
+        if (hdr.ca_bump > 0) {
+            if (hdr.ca_lz4_size == hdr.ca_bump) {
+                memcpy(g_ca_base, p, (size_t)hdr.ca_bump);
+            } else {
+                size_t dec = compression_decode_buffer(g_ca_base, (size_t)hdr.ca_bump,
+                                                       p, (size_t)hdr.ca_lz4_size, NULL, COMPRESSION_LZ4);
+                if (dec != (size_t)hdr.ca_bump) {
+                    LOG("[nvn-ss] cmd/pin arena LZ4 decode failed (%zu != %llu)",
+                        dec, (unsigned long long)hdr.ca_bump);
+                    pthread_mutex_unlock(&g_ca_mu);
+                    pthread_mutex_unlock(&g_live_mu);
+                    pthread_mutex_unlock(&g_pin_mu);
+                    pthread_mutex_unlock(&g_copy_mu);
+                    return 0;
+                }
+            }
+        }
+        if (old_bump > (size_t)hdr.ca_bump) {
+            memset(g_ca_base + hdr.ca_bump, 0, old_bump - (size_t)hdr.ca_bump);
+        }
+        g_ca_bump = (size_t)hdr.ca_bump;
+        memcpy(g_ca_free, hdr.ca_free, sizeof g_ca_free);
+    }
+    p += (size_t)hdr.ca_lz4_size;
+
+    /* 2. Restore g_cbk live copy index */
+    for (size_t i = 0; i < g_cbk_cap; i++) {
+        if (g_cbk[i].used) free(g_cbk[i].v);
+    }
+    free(g_cbk);
+    g_cbk = NULL; g_cbk_cap = g_cbk_used = g_cbk_empty = 0;
+    g_ncopies = 0;
+    atomic_store_explicit(&g_copy_bytes, 0, memory_order_relaxed);
+    for (uint32_t i = 0; i < hdr.n_copies; i++) {
+        cmd_copy cc;
+        memcpy(&cc, p, sizeof cc); p += sizeof cc;
+        copy_bucket *b = cbk_get(cc.ctl_lo >> COPY_PAGE_SHIFT, 1);
+        if (b->empty) { b->empty = 0; g_cbk_empty--; }
+        if (b->n == b->cap) {
+            b->cap = b->cap ? b->cap * 2 : 8;
+            b->v = realloc(b->v, b->cap * sizeof *b->v);
+            if (!b->v) die("command copy restore");
+        }
+        b->v[b->n++] = cc;
+        g_ncopies++;
+        if (cc.copy) {
+            const copy_prefix *pf = (const copy_prefix *)(cc.copy - sizeof(copy_prefix));
+            atomic_fetch_add_explicit(&g_copy_bytes, ca_usable_size(pf), memory_order_relaxed);
+        }
+    }
+
+    /* 3. Restore g_pin_tab / g_pin_ptrs pointing into restored cmd/pin arena */
+    free(g_pin_tab); g_pin_tab = NULL; g_pin_cap = 0; g_pin_n = 0;
+    free(g_pin_ptrs.v); g_pin_ptrs = (pin_set){0};
+    free(g_pin_gone); g_pin_gone = NULL; g_pin_gone_n = g_pin_gone_cap = 0;
+    g_pin_sweep_id = hdr.pin_sweep_id ? hdr.pin_sweep_id : 1;
+    g_pin_win_end = 0; g_pin_scan_done = 1; g_pin_scan_ok = 0;
+    if (hdr.n_pins > 0) {
+        size_t cap = 4096;
+        while (cap < (size_t)hdr.n_pins * 2 + 2) cap *= 2;
+        g_pin_tab = calloc(cap, sizeof *g_pin_tab);
+        g_pin_ptrs.v = calloc(cap, sizeof(pin_t *));
+        g_pin_ptrs.cap = cap;
+        g_pin_cap = cap;
+        if (!g_pin_tab || !g_pin_ptrs.v) die("texture pin restore");
+        for (uint32_t i = 0; i < hdr.n_pins; i++) {
+            uint64_t addr = 0;
+            memcpy(&addr, p, sizeof addr); p += sizeof addr;
+            pin_t *pt = (pin_t *)(uintptr_t)addr;
+            if (!pt) continue;
+            size_t j = pin_slot(pt->t.serial, g_pin_cap);
+            while (g_pin_tab[j]) j = (j + 1) & (g_pin_cap - 1);
+            g_pin_tab[j] = pt;
+            g_pin_n++;
+            ptrs_put(&g_pin_ptrs, pt);
+        }
+    }
+
+    /* 4. Restore g_live_mem map */
+    nvn_hm_clear(&g_live_mem, free);
+    for (uint32_t i = 0; i < hdr.n_live_mem; i++) {
+        tex_t *c = malloc(sizeof *c);
+        if (!c) die("live_mem restore");
+        memcpy(c, p, sizeof *c); p += sizeof *c;
+        if (c->mem) {
+            uint64_t k = (uint64_t)(uintptr_t)c->mem;
+            tex_t *old = nvn_hm_put(&g_live_mem, &k, c);
+            free(old);
+        } else {
+            free(c);
+        }
+    }
+
+    /* 5. Restore counters & reset window pacing/present tickets */
+    uint64_t cur_ser = atomic_load_explicit(&g_nvn_serial, memory_order_relaxed);
+    if (hdr.serial > cur_ser) atomic_store_explicit(&g_nvn_serial, hdr.serial, memory_order_relaxed);
+    __atomic_store_n(&g_submits, hdr.submits, __ATOMIC_RELAXED);
+    atomic_store_explicit(&g_depth_near_minus_w, hdr.depth_near_minus_w, memory_order_relaxed);
+    g_last_present_win = (win_t *)(uintptr_t)hdr.last_present_win;
+    g_xp_win = NULL;
+    memset(g_xp_job, 0, sizeof g_xp_job);
+
+    if (g_last_present_win && g_last_present_win->magic == MAGIC('W', 'I', 'N', 'D')) {
+        g_last_present_win->pace = 0;
+        memset(g_last_present_win->avail, 0, sizeof g_last_present_win->avail);
+        memset(g_last_present_win->ticket, 0, sizeof g_last_present_win->ticket);
+    }
+
+    pthread_mutex_unlock(&g_ca_mu);
+    pthread_mutex_unlock(&g_live_mu);
+    pthread_mutex_unlock(&g_pin_mu);
+    pthread_mutex_unlock(&g_copy_mu);
+
+    LOG("[nvn-ss] HLE restored: arena=%llu B copies=%u pins=%u live_mem=%u serial=%llu",
+        (unsigned long long)hdr.ca_bump, hdr.n_copies, hdr.n_pins, hdr.n_live_mem,
+        (unsigned long long)hdr.serial);
+    return 1;
 }

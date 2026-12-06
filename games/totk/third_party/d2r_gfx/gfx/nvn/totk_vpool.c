@@ -8,9 +8,12 @@
 #include "nvn_mtl.h"
 #include "nvn_dirty.h"
 #include "../../host/hle.h"
+#include "../../../../runtime/savestate.h"
 #include <mach/mach.h>
 #include "mach_vm_compat.h"
 #include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 #define F_CPU_NO_ACCESS NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS
@@ -24,7 +27,24 @@ static pthread_mutex_t g_map_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t host_page(void) { return (uint64_t)getpagesize(); }
 static uint64_t round_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
 
+/* Deterministic fixed VA range for TOTK physical/virtual pools (0x7300000000..0x7400000000 = 4 GiB)
+   so GPU addresses stored in guest RAM remain valid across cold-boot save state restores. */
+#define VPOOL_VA_LO 0x7300000000ULL
+#define VPOOL_VA_HI 0x7400000000ULL
+static uintptr_t g_vpool_cursor = VPOOL_VA_LO;
+typedef struct { uintptr_t host; uint64_t span; uint32_t flags; uint32_t _pad; } vpool_rec_t;
+static vpool_rec_t g_vpools[256];
+static int g_nvpools;
+
 static uint8_t *vm_fresh(uint64_t span) {
+    uint64_t step = round_up(span, TOTK_VPOOL_PAGE);
+    if (g_vpool_cursor + step <= VPOOL_VA_HI) {
+        mach_vm_address_t req = (mach_vm_address_t)g_vpool_cursor;
+        if (mach_vm_allocate(mach_task_self(), &req, span, VM_FLAGS_FIXED) == KERN_SUCCESS) {
+            g_vpool_cursor += (uintptr_t)step;
+            return (uint8_t *)(uintptr_t)req;
+        }
+    }
     mach_vm_address_t a = 0;
     kern_return_t kr = mach_vm_allocate(mach_task_self(), &a, span, VM_FLAGS_ANYWHERE);
     if (kr != KERN_SUCCESS) { LOG("【红】vpool: mach_vm_allocate(%#llx) failed kr=%d", span, kr); return NULL; }
@@ -43,7 +63,12 @@ int totk_vpool_init(pool_t *o) {
         return 1;   // aliases the game storage directly
     }
     o->span = round_up(o->size, host_page());
+    pthread_mutex_lock(&g_map_mu);
     o->host = vm_fresh(o->span);
+    if (o->host && g_nvpools < 256) {
+        g_vpools[g_nvpools++] = (vpool_rec_t){ (uintptr_t)o->host, o->span, o->flags, 0 };
+    }
+    pthread_mutex_unlock(&g_map_mu);
     if (!o->host) return 0;
     o->mem = o->host;
     return 1;
@@ -51,6 +76,11 @@ int totk_vpool_init(pool_t *o) {
 
 int totk_vpool_fini(pool_t *o) {
     if (!o->host) return 0;
+    pthread_mutex_lock(&g_map_mu);
+    for (int i = 0; i < g_nvpools; i++) {
+        if (g_vpools[i].host == (uintptr_t)o->host) { g_vpools[i] = g_vpools[--g_nvpools]; break; }
+    }
+    pthread_mutex_unlock(&g_map_mu);
     mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)(uintptr_t)o->host, o->span);
     o->host = NULL; o->mem = o->game_mem; o->span = 0;
     return 1;
@@ -117,5 +147,82 @@ int totk_vpool_map(pool_t *v, int count, const totk_mapping_request *r) {
     nvn_dirty_add_range(v->mem, v->size);
     pthread_mutex_unlock(&g_map_mu);
     if (!ok) die("vpool: mapping failed after validation; virtual pool %p is inconsistent", (void *)v);
+    return 1;
+}
+
+/* ---------- Save State vpool span enumeration + cold-boot VM allocation & remap restore ---------- */
+int totk_vpool_ss_enum_spans(dm_ss_mem_span_t *out, int max_spans) {
+    if (!out || max_spans <= 0) return 0;
+    int n = 0;
+    pthread_mutex_lock(&g_map_mu);
+    for (int i = 0; i < g_nvpools && n < max_spans; i++) {
+        if (g_vpools[i].flags & F_VIRTUAL) continue; /* virtual pools alias physical storage */
+        if (g_vpools[i].host && g_vpools[i].span) {
+            out[n++] = (dm_ss_mem_span_t){ g_vpools[i].host, (size_t)g_vpools[i].span, 8 };
+        }
+    }
+    pthread_mutex_unlock(&g_map_mu);
+    return n;
+}
+
+int totk_vpool_ss_save(uint8_t **buf_out, size_t *len_out) {
+    if (buf_out) *buf_out = NULL;
+    if (len_out) *len_out = 0;
+    pthread_mutex_lock(&g_map_mu);
+    uint32_t np = (uint32_t)g_nvpools, nm = (uint32_t)g_nvmap;
+    size_t tot = 8 + (size_t)np * sizeof(vpool_rec_t) + (size_t)nm * sizeof(vmap_ent);
+    uint8_t *buf = malloc(tot);
+    if (buf) {
+        memcpy(buf, &np, 4);
+        memcpy(buf + 4, &nm, 4);
+        size_t off = 8;
+        if (np) { memcpy(buf + off, g_vpools, (size_t)np * sizeof(vpool_rec_t)); off += (size_t)np * sizeof(vpool_rec_t); }
+        if (nm) { memcpy(buf + off, g_vmap, (size_t)nm * sizeof(vmap_ent)); off += (size_t)nm * sizeof(vmap_ent); }
+        *buf_out = buf; *len_out = off;
+    }
+    pthread_mutex_unlock(&g_map_mu);
+    return buf != NULL;
+}
+
+int totk_vpool_ss_restore(const uint8_t *buf, size_t len) {
+    if (!buf || len < 8) return 1;
+    uint32_t np = 0, nm = 0;
+    memcpy(&np, buf, 4); memcpy(&nm, buf + 4, 4);
+    if (np > 256 || nm > 512 || 8 + (size_t)np * sizeof(vpool_rec_t) + (size_t)nm * sizeof(vmap_ent) > len) return 0;
+    const vpool_rec_t *precs = (const vpool_rec_t *)(buf + 8);
+    const vmap_ent *mrecs = (const vmap_ent *)(buf + 8 + (size_t)np * sizeof(vpool_rec_t));
+
+    pthread_mutex_lock(&g_map_mu);
+    /* Ensure every saved physical/virtual host VM range exists at its exact fixed VA */
+    for (uint32_t i = 0; i < np; i++) {
+        int have = 0;
+        for (int j = 0; j < g_nvpools; j++) {
+            if (g_vpools[j].host == precs[i].host && g_vpools[j].span == precs[i].span) { have = 1; break; }
+        }
+        if (!have && precs[i].host && precs[i].span) {
+            mach_vm_address_t req = (mach_vm_address_t)precs[i].host;
+            kern_return_t kr = mach_vm_allocate(mach_task_self(), &req, precs[i].span, VM_FLAGS_FIXED);
+            if (kr == KERN_SUCCESS && g_nvpools < 256) {
+                g_vpools[g_nvpools++] = precs[i];
+                uintptr_t end = (uintptr_t)round_up(precs[i].host + precs[i].span, TOTK_VPOOL_PAGE);
+                if (end > g_vpool_cursor && end <= VPOOL_VA_HI) g_vpool_cursor = end;
+            }
+        }
+    }
+    /* Replay virtual -> physical alias mappings */
+    g_nvmap = 0;
+    for (uint32_t i = 0; i < nm; i++) {
+        mach_vm_address_t dst = (mach_vm_address_t)mrecs[i].va;
+        if (!dst || !mrecs[i].size) continue;
+        if (!mrecs[i].cpu) {
+            mach_vm_allocate(mach_task_self(), &dst, mrecs[i].size, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE);
+        } else {
+            vm_prot_t cur = 0, max = 0;
+            mach_vm_remap(mach_task_self(), &dst, mrecs[i].size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                          mach_task_self(), (mach_vm_address_t)mrecs[i].cpu, FALSE, &cur, &max, VM_INHERIT_NONE);
+        }
+        vmap_note(mrecs[i].va, mrecs[i].size, mrecs[i].cpu);
+    }
+    pthread_mutex_unlock(&g_map_mu);
     return 1;
 }

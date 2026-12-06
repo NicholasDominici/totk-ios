@@ -407,7 +407,7 @@ test-opus-codec:
 SAVESTATE_TEST_WORK ?= /tmp/totk-savestate-tests
 test-savestate:
 	mkdir -p "$(SAVESTATE_TEST_WORK)"
-	xcrun clang -std=c11 -O1 -g -Wall -Wextra -Werror -Iruntime -Ithird_party/d2r_gfx/gfx/nvn/include tests/savestate/test_savestate.c runtime/savestate.c runtime/threads.c runtime/time_host.c runtime/thread_enter.S -lcompression -o "$(SAVESTATE_TEST_WORK)/test_savestate"
+	xcrun clang -std=c11 -O1 -g -fstack-protector-strong -Wall -Wextra -Werror -Iruntime -Ithird_party/d2r_gfx/gfx/nvn/include tests/savestate/test_savestate.c runtime/savestate.c runtime/threads.c runtime/time_host.c runtime/hle_stack.c runtime/hle_stack.S runtime/thread_enter.S -lcompression -o "$(SAVESTATE_TEST_WORK)/test_savestate"
 	"$(SAVESTATE_TEST_WORK)/test_savestate"
 
 test-savestate-nvn:

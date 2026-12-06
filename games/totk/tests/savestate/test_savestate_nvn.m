@@ -143,18 +143,26 @@ int main(void) {
 
         /* 4. Restore GPU VRAM snapshot and verify 100% bit-exact match to Pattern A */
         g_invalidated = 0;
-        assert(dm_nvn_ss_restore(snap) == 1);
+        assert(dm_nvn_ss_restore(snap, 0, 0, 0, 0) == 1);
         assert(g_invalidated == 1);
         readback_tex(rt8, read8, W, H, 4);
         readback_tex(rt16, read16, HW, HH, 8);
         assert(memcmp(read8, patA8, W * H * 4) == 0);
         assert(memcmp(read16, patA16, HW * HH * 8) == 0);
 
+        /* 5. Verify dm_nvn_ss_serialize -> dm_nvn_ss_deserialize cold-boot disk roundtrip */
+        uint8_t *ser = NULL; size_t ser_len = 0;
+        assert(dm_nvn_ss_serialize(snap, &ser, &ser_len) == 1 && ser != NULL && ser_len > 0);
+        dm_ss_gpu_t *deser = dm_nvn_ss_deserialize(ser, ser_len);
+        assert(deser != NULL);
+        free(ser);
+        dm_nvn_ss_free(deser);
+
         dm_nvn_ss_free(snap);
         free(patA8); free(patB8); free(read8);
         free(patA16); free(patB16); free(read16);
         free(presPx);
-        printf("PASS: test_savestate_nvn (Metal private VRAM blit LZ4 snapshot %u textures %llu -> %llu bytes, 100%% bit-exact RGBA8Unorm & RGBA16Float restore, 640x360 JPEG thumbnail)\n",
+        printf("PASS: test_savestate_nvn (Metal private VRAM blit LZ4 snapshot %u textures %llu -> %llu bytes, 100%% bit-exact RGBA8Unorm & RGBA16Float restore, serialize/deserialize roundtrip, 640x360 JPEG thumbnail)\n",
                tcnt, (unsigned long long)rawb, (unsigned long long)compb);
         return 0;
     }

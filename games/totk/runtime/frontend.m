@@ -206,6 +206,7 @@ static void front_install_menu(void){
  quit.keyEquivalentModifierMask=NSEventModifierFlagCommand;quit.target=window;
  [appMenu addItem:quit];
  g_ss_target=[DmSaveStatesMenuTarget new];
+ dm_ss_register_toggle_cb(ss_mac_toggle_from_pad);
  NSMenu *statesMenu=[[NSMenu alloc] initWithTitle:@"States"];
  NSMenuItem *ssItem=[statesMenu addItemWithTitle:@"Save States…" action:@selector(openGallery:) keyEquivalent:@"l"];
  ssItem.keyEquivalentModifierMask=NSEventModifierFlagCommand|NSEventModifierFlagShift;

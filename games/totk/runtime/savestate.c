@@ -868,3 +868,41 @@ void dm_ss_present_safepoint(void) {
         dm_stack_call(top, ss_load_on_scratch, &g_load_args);
     }
 }
+
+/* ---- Gamepad navigation & controller toggle shortcut (ZL + ZR + Minus) ---- */
+__attribute__((weak)) void dm_input_hold(int on) { (void)on; }
+__attribute__((weak)) void dm_input_peek(uint64_t *buttons, int32_t axes[4]) {
+    if (buttons) *buttons = 0;
+    if (axes) axes[0] = axes[1] = axes[2] = axes[3] = 0;
+}
+
+static _Atomic uintptr_t g_ss_toggle_cb;
+static _Atomic int g_ss_combo_held;
+static _Atomic uint64_t g_ss_combo_last_ns;
+
+void dm_ss_input_hold(int on) {
+    dm_input_hold(on);
+}
+
+void dm_ss_input_peek(uint64_t *buttons, int32_t axes[4]) {
+    dm_input_peek(buttons, axes);
+}
+
+void dm_ss_register_toggle_cb(void (*cb)(void)) {
+    atomic_store(&g_ss_toggle_cb, (uintptr_t)cb);
+}
+
+void dm_ss_check_pad_shortcut(uint64_t raw_buttons) {
+    /* ZL (1<<8) + ZR (1<<9) + Minus (1<<11) */
+    const uint64_t combo = (1ull << 8) | (1ull << 9) | (1ull << 11);
+    int down = ((raw_buttons & combo) == combo);
+    int prev = atomic_exchange(&g_ss_combo_held, down);
+    if (down && !prev) {
+        uint64_t t = runtime_now_ns();
+        uint64_t last = atomic_load(&g_ss_combo_last_ns);
+        if (last && t - last < 250000000ull) return;
+        atomic_store(&g_ss_combo_last_ns, t);
+        void (*cb)(void) = (void (*)(void))atomic_load(&g_ss_toggle_cb);
+        if (cb) cb();
+    }
+}

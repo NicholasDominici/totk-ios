@@ -66,12 +66,24 @@ void runtime_shortcut_help_toggle(void) {}
 @property(nonatomic,copy) NSString *regionLog;  // division regions of the last layout, for the log line
 @property(nonatomic,copy) NSString *layoutLog;
 - (BOOL)openSettings;
+- (void)openSaveStatesWithGamepadFocus:(BOOL)gamepadFocus;
+- (void)toggleSaveStatesFromGamepad;
 - (void)updateDisplayGeometry;
 @end
+static __weak TOTKGameController *g_totkGameController;
+void totk_savestates_toggle(void) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ totk_savestates_toggle(); });
+        return;
+    }
+    [g_totkGameController toggleSaveStatesFromGamepad];
+}
 @implementation TOTKGameController
 - (void)loadView { self.view = [TOTKRootView new]; }
 - (void)viewDidLoad {
     [super viewDidLoad];
+    g_totkGameController = self;
+    dm_ss_register_toggle_cb(totk_savestates_toggle);
     self.view.backgroundColor = UIColor.blackColor;
 #if __has_include(<UIKit/UIHingeInteraction.h>)
     if (@available(iOS 27.1, *)) {
@@ -178,17 +190,28 @@ void runtime_shortcut_help_toggle(void) {}
     });
     [self presentViewController:settings animated:YES completion:nil];return YES;
 }
-- (void)openSaveStates {
+- (void)openSaveStatesWithGamepadFocus:(BOOL)gamepadFocus {
     if (self.presentedViewController) return;
     /* Keep the live game running beneath the floating strip so nvnQueuePresentTexture
        executes save/load safepoints immediately, while suspending touch buttons. */
     self.touchPad.suspended = YES;
     TOTKSaveStatesOverlayController *overlay = [TOTKSaveStatesOverlayController new];
+    overlay.openedByGamepad = gamepadFocus;
     __weak TOTKGameController *weakSelf = self;
     overlay.onDismiss = ^{
         weakSelf.touchPad.suspended = NO;
     };
     [self presentViewController:overlay animated:YES completion:nil];
+}
+- (void)openSaveStates {
+    [self openSaveStatesWithGamepadFocus:NO];
+}
+- (void)toggleSaveStatesFromGamepad {
+    if ([self.presentedViewController isKindOfClass:TOTKSaveStatesOverlayController.class]) {
+        [(TOTKSaveStatesOverlayController *)self.presentedViewController dismissOverlay];
+    } else if (!self.presentedViewController) {
+        [self openSaveStatesWithGamepadFocus:YES];
+    }
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];

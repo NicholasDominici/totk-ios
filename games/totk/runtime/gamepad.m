@@ -15,6 +15,7 @@
 
 static pthread_mutex_t gamepadLock = PTHREAD_MUTEX_INITIALIZER;
 static RuntimeGamepadState gamepadState;
+static RuntimeGamepadState touchState;
 static uint64_t pressedEdges;
 static BOOL started;
 static uint16_t controllerMap[CONTROLLER_BUTTONS];
@@ -151,7 +152,9 @@ static void refresh_gamepads(void) {
     pthread_mutex_lock(&gamepadLock);
     pressedEdges |= next.buttons & ~gamepadState.buttons;
     gamepadState = next;
+    uint64_t mergedPad = gamepadState.buttons | touchState.buttons;
     pthread_mutex_unlock(&gamepadLock);
+    runtime_input_check_shortcut(mergedPad);
 }
 
 #if TARGET_OS_IOS
@@ -252,12 +255,13 @@ void runtime_gamepad_clear(void) {
 /* On-screen touch controls (iPhone, ios/app/Sources/touch_controls.m) feed a second state merged with the physical
    controllers: buttons are OR-ed (a tap shorter than one game frame is latched like a controller press), each stick
    axis takes the stronger value. */
-static RuntimeGamepadState touchState;
 void runtime_touch_pad_set(const RuntimeGamepadState *s) {
     pthread_mutex_lock(&gamepadLock);
     pressedEdges |= s->buttons & ~touchState.buttons;
     touchState = *s;
+    uint64_t mergedPad = gamepadState.buttons | touchState.buttons;
     pthread_mutex_unlock(&gamepadLock);
+    runtime_input_check_shortcut(mergedPad);
 }
 
 void runtime_gamepad_read(RuntimeGamepadState *out) {

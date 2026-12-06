@@ -1,5 +1,6 @@
 /* Minimal Save States floating HUD panel for macOS (included by frontend.m).
- * Click any screenshot to resume, click an empty slot to save, or press-and-hold / right-click to overwrite or delete.
+ * Mouse: click screenshot to resume, click + to save, press-and-hold or right-click to overwrite or delete.
+ * Gamepad: ZL+ZR+Minus toggles panel; D-pad/Left Stick navigates; A resumes/saves; hold A or X/Y for Overwrite/Delete; B closes.
  */
 #pragma once
 #import <Cocoa/Cocoa.h>
@@ -8,6 +9,7 @@
 
 @interface DmSaveSlotCardView : NSView
 @property (nonatomic) dm_ss_slot_info_t info;
+@property (nonatomic) BOOL gamepadFocused;
 @property (nonatomic, copy) void (^onLoad)(int slot);
 @property (nonatomic, copy) void (^onSave)(int slot);
 @property (nonatomic, copy) void (^onDelete)(int slot);
@@ -71,11 +73,26 @@
     return self;
 }
 
+- (void)updateBorder {
+    if (_gamepadFocused) {
+        self.layer.borderColor = NSColor.whiteColor.CGColor;
+        self.layer.borderWidth = 2.5;
+        _plusLabel.textColor = [NSColor colorWithWhite:1 alpha:0.95];
+    } else {
+        self.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.18].CGColor;
+        self.layer.borderWidth = 1.0;
+        _plusLabel.textColor = [NSColor colorWithWhite:1 alpha:0.46];
+    }
+}
+
+- (void)setGamepadFocused:(BOOL)gamepadFocused {
+    _gamepadFocused = gamepadFocused;
+    [self updateBorder];
+}
+
 - (void)applyInfo:(dm_ss_slot_info_t)info {
     _info = info;
     if (info.occupied) {
-        self.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.18].CGColor;
-        self.layer.borderWidth = 1.0;
         _plusLabel.hidden = YES;
         _imgView.hidden = NO;
         _scrim.hidden = NO;
@@ -93,14 +110,13 @@
         else if (dt < 86400) _timeLabel.stringValue = [NSString stringWithFormat:@"%dh ago", (int)(dt / 3600)];
         else _timeLabel.stringValue = [NSString stringWithFormat:@"%dd ago", (int)(dt / 86400)];
     } else {
-        self.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.18].CGColor;
-        self.layer.borderWidth = 1.0;
         _imgView.image = nil;
         _imgView.hidden = YES;
         _scrim.hidden = YES;
         _timeLabel.stringValue = @"";
         _plusLabel.hidden = NO;
     }
+    [self updateBorder];
 }
 
 - (NSMenu *)slotContextMenu {
@@ -137,11 +153,25 @@
 
 @interface DmSaveStatesPanel : NSPanel
 - (void)refresh;
+- (void)showWithGamepadFocus:(BOOL)focus;
 @end
 
 @implementation DmSaveStatesPanel {
     NSMutableArray<DmSaveSlotCardView *> *_cards;
     NSTextField *_statusLabel;
+    NSView *_actionBar;
+    NSButton *_overwriteBtn;
+    NSButton *_deleteBtn;
+    NSTimer *_padTimer;
+    uint64_t _prevBtn;
+    BOOL _pollReady;
+    int _focusIdx;          /* -1 = no gamepad focus */
+    int _actionSlot;        /* 0 = action bar closed */
+    int _actionSel;         /* 0 = Overwrite, 1 = Delete */
+    int _navDir;
+    CFTimeInterval _navNextTime;
+    CFTimeInterval _aDownTime;
+    BOOL _aHoldFired;
 }
 
 - (instancetype)init {
@@ -155,6 +185,7 @@
     self.floatingPanel = YES;
     self.releasedWhenClosed = NO;
     self.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    _focusIdx = -1;
 
     NSVisualEffectView *bg = [[NSVisualEffectView alloc] initWithFrame:r];
     bg.material = NSVisualEffectMaterialHUDWindow;
@@ -171,8 +202,28 @@
     _statusLabel = [NSTextField labelWithString:@""];
     _statusLabel.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
     _statusLabel.textColor = [NSColor colorWithWhite:1 alpha:0.65];
-    _statusLabel.frame = NSMakeRect(130, 318, 560, 17);
+    _statusLabel.frame = NSMakeRect(130, 318, 420, 17);
     [bg addSubview:_statusLabel];
+
+    /* Inline gamepad action pill (Overwrite / Delete) — hidden until hold-A or X/Y */
+    _actionBar = [[NSView alloc] initWithFrame:NSMakeRect(560, 312, 190, 30)];
+    _actionBar.wantsLayer = YES;
+    _actionBar.layer.cornerRadius = 15;
+    _actionBar.layer.backgroundColor = [NSColor colorWithWhite:0.15 alpha:0.95].CGColor;
+    _actionBar.hidden = YES;
+    _overwriteBtn = [NSButton buttonWithTitle:@"Overwrite" target:self action:@selector(actionOverwrite:)];
+    _overwriteBtn.bordered = NO;
+    _overwriteBtn.wantsLayer = YES;
+    _overwriteBtn.layer.cornerRadius = 11;
+    _overwriteBtn.frame = NSMakeRect(4, 4, 92, 22);
+    [_actionBar addSubview:_overwriteBtn];
+    _deleteBtn = [NSButton buttonWithTitle:@"Delete" target:self action:@selector(actionDelete:)];
+    _deleteBtn.bordered = NO;
+    _deleteBtn.wantsLayer = YES;
+    _deleteBtn.layer.cornerRadius = 11;
+    _deleteBtn.frame = NSMakeRect(100, 4, 86, 22);
+    [_actionBar addSubview:_deleteBtn];
+    [bg addSubview:_actionBar];
 
     NSButton *saveBtn = [NSButton buttonWithTitle:@"+ Save" target:self action:@selector(saveNextPressed:)];
     saveBtn.bezelStyle = NSBezelStyleRounded;
@@ -200,6 +251,175 @@
     [self refresh];
     return self;
 }
+
+- (void)showWithGamepadFocus:(BOOL)focus {
+    [self refresh];
+    _actionSlot = 0;
+    _actionBar.hidden = YES;
+    _focusIdx = focus ? 0 : -1;
+    [self syncFocusUI];
+    [self makeKeyAndOrderFront:nil];
+    [self startGamepadPoll];
+}
+
+- (void)orderOut:(id)sender {
+    [self stopGamepadPoll];
+    [super orderOut:sender];
+}
+
+- (void)close {
+    [self stopGamepadPoll];
+    [super close];
+}
+
+- (void)startGamepadPoll {
+    dm_ss_input_hold(1);
+    _pollReady = NO;
+    _navDir = 0;
+    _aDownTime = 0;
+    _aHoldFired = NO;
+    [_padTimer invalidate];
+    __weak DmSaveStatesPanel *weakSelf = self;
+    _padTimer = [NSTimer timerWithTimeInterval:1.0 / 60.0 repeats:YES block:^(NSTimer *t) {
+        (void)t;
+        [weakSelf pollGamepad];
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:_padTimer forMode:NSRunLoopCommonModes];
+}
+
+- (void)stopGamepadPoll {
+    [_padTimer invalidate];
+    _padTimer = nil;
+    _actionSlot = 0;
+    _actionBar.hidden = YES;
+    dm_ss_input_hold(0);
+}
+
+- (void)syncFocusUI {
+    for (int i = 0; i < (int)_cards.count; i++) {
+        _cards[i].gamepadFocused = (i == _focusIdx);
+    }
+}
+
+- (void)syncActionBarUI {
+    _actionBar.hidden = (_actionSlot == 0);
+    if (_actionSlot == 0) return;
+    _overwriteBtn.layer.backgroundColor = (_actionSel == 0 ? NSColor.whiteColor : [NSColor colorWithWhite:1 alpha:0.12]).CGColor;
+    _overwriteBtn.attributedTitle = [[NSAttributedString alloc] initWithString:@"Overwrite" attributes:@{
+        NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName: _actionSel == 0 ? NSColor.blackColor : NSColor.whiteColor,
+    }];
+    _deleteBtn.layer.backgroundColor = (_actionSel == 1 ? [NSColor colorWithRed:0.88 green:0.16 blue:0.20 alpha:1.0] : [NSColor colorWithWhite:1 alpha:0.12]).CGColor;
+    _deleteBtn.attributedTitle = [[NSAttributedString alloc] initWithString:@"Delete" attributes:@{
+        NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName: _actionSel == 1 ? NSColor.whiteColor : [NSColor colorWithRed:1 green:0.45 blue:0.45 alpha:1.0],
+    }];
+}
+
+- (void)pollGamepad {
+    if (!self.isVisible) { [self stopGamepadPoll]; return; }
+    uint64_t b = 0; int32_t axes[4] = {0, 0, 0, 0};
+    dm_ss_input_peek(&b, axes);
+    CFTimeInterval now = CACurrentMediaTime();
+    if (!_pollReady) { _prevBtn = b; _pollReady = YES; return; }
+    uint64_t pressed = b & ~_prevBtn;
+    uint64_t released = ~b & _prevBtn;
+    _prevBtn = b;
+
+    const uint64_t kA = 1ull << 0, kB = 1ull << 1, kX = 1ull << 2, kY = 1ull << 3;
+    const uint64_t kL = 1ull << 12, kU = 1ull << 13, kR = 1ull << 14, kD = 1ull << 15;
+    int dir = 0;
+    if ((b & kL) || axes[0] < -14000) dir = 1;
+    else if ((b & kR) || axes[0] > 14000) dir = 2;
+    else if ((b & kU) || axes[1] > 14000) dir = 3;
+    else if ((b & kD) || axes[1] < -14000) dir = 4;
+
+    if (_actionSlot > 0) {
+        if (dir) {
+            BOOL changed = (dir != _navDir);
+            if (changed || now >= _navNextTime) {
+                _navDir = dir;
+                _navNextTime = now + (changed ? 0.30 : 0.16);
+                _actionSel = _actionSel ? 0 : 1;
+                [self syncActionBarUI];
+            }
+        } else {
+            _navDir = 0;
+        }
+        if (pressed & kB) { _actionSlot = 0; [self syncActionBarUI]; return; }
+        if (pressed & kA) {
+            int s = _actionSlot, sel = _actionSel;
+            _actionSlot = 0; [self syncActionBarUI];
+            if (sel == 0) [self doSave:s];
+            else { dm_ss_delete_slot(s); [self refresh]; }
+            return;
+        }
+        return;
+    }
+
+    if (dir) {
+        BOOL fire = NO;
+        if (dir != _navDir) { _navDir = dir; _navNextTime = now + 0.30; fire = YES; }
+        else if (now >= _navNextTime) { _navNextTime = now + 0.14; fire = YES; }
+        if (fire) {
+            if (_focusIdx < 0) { _focusIdx = 0; }
+            else {
+                int col = _focusIdx % 4, row = _focusIdx / 4;
+                if (dir == 1 && col > 0) col--;
+                else if (dir == 2 && col < 3) col++;
+                else if (dir == 3 && row > 0) row--;
+                else if (dir == 4 && row < 1) row++;
+                int next = row * 4 + col;
+                if (next < (int)_cards.count) _focusIdx = next;
+            }
+            [self syncFocusUI];
+        }
+    } else {
+        _navDir = 0;
+    }
+
+    if (pressed & kB) { [self orderOut:nil]; return; }
+
+    if (pressed & (kX | kY)) {
+        if (_focusIdx < 0) { _focusIdx = 0; [self syncFocusUI]; }
+        if (_focusIdx < (int)_cards.count && _cards[_focusIdx].info.occupied) {
+            _actionSlot = _cards[_focusIdx].info.slot;
+            _actionSel = 0;
+            [self syncActionBarUI];
+        }
+        return;
+    }
+
+    if (pressed & kA) {
+        if (_focusIdx < 0) { _focusIdx = 0; [self syncFocusUI]; return; }
+        if (_focusIdx < (int)_cards.count) {
+            dm_ss_slot_info_t info = _cards[_focusIdx].info;
+            if (!info.occupied) {
+                [self doSave:info.slot];
+                _aDownTime = 0; _aHoldFired = NO;
+            } else {
+                _aDownTime = now; _aHoldFired = NO;
+            }
+        }
+    }
+    if (_aDownTime > 0 && !_aHoldFired && (b & kA) && (now - _aDownTime >= 0.42)) {
+        _aHoldFired = YES; _aDownTime = 0;
+        if (_focusIdx >= 0 && _focusIdx < (int)_cards.count && _cards[_focusIdx].info.occupied) {
+            _actionSlot = _cards[_focusIdx].info.slot;
+            _actionSel = 0;
+            [self syncActionBarUI];
+        }
+    }
+    if (released & kA) {
+        if (_aDownTime > 0 && !_aHoldFired && _focusIdx >= 0 && _focusIdx < (int)_cards.count && _cards[_focusIdx].info.occupied) {
+            [self doLoad:_cards[_focusIdx].info.slot];
+        }
+        _aDownTime = 0; _aHoldFired = NO;
+    }
+}
+
+- (void)actionOverwrite:(id)s { (void)s; int sl = _actionSlot; _actionSlot = 0; [self syncActionBarUI]; if (sl) [self doSave:sl]; }
+- (void)actionDelete:(id)s { (void)s; int sl = _actionSlot; _actionSlot = 0; [self syncActionBarUI]; if (sl) { dm_ss_delete_slot(sl); [self refresh]; } }
 
 static void ss_mac_panel_cb(int slot, int is_load, int ok, const char *msg, void *user) {
     DmSaveStatesPanel *panel = (__bridge_transfer DmSaveStatesPanel *)user;
@@ -244,14 +464,21 @@ static void ss_mac_panel_cb(int slot, int is_load, int ok, const char *msg, void
 
 static DmSaveStatesPanel *g_ss_panel;
 
+static void ss_mac_toggle_from_pad(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!g_ss_panel) g_ss_panel = [DmSaveStatesPanel new];
+        if (g_ss_panel.isVisible) [g_ss_panel orderOut:nil];
+        else [g_ss_panel showWithGamepadFocus:YES];
+    });
+}
+
 @interface DmSaveStatesMenuTarget : NSObject
 @end
 @implementation DmSaveStatesMenuTarget
 - (void)openGallery:(id)sender {
     (void)sender;
     if (!g_ss_panel) g_ss_panel = [DmSaveStatesPanel new];
-    [g_ss_panel refresh];
-    [g_ss_panel makeKeyAndOrderFront:nil];
+    [g_ss_panel showWithGamepadFocus:NO];
 }
 @end
 

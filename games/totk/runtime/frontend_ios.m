@@ -9,6 +9,8 @@
 #include "totk_scene_geometry.h"
 #include "totk_live_display.h"
 #include "totk_ui_lang.h"
+#include "savestate.h"
+__attribute__((weak)) void totk_savestates_toggle(void) {}
 static CAMetalLayer *metalLayer;
 static UIView *bootOverlay;
 static UILabel *bootStage,*bootDetail;
@@ -168,6 +170,7 @@ void runtime_ios_attach_layer(CAMetalLayer *layer,UIView *host){
 void runtime_front_run(void(*callback)(void)){
  if(!metalLayer)runtime_fail("iOS view not attached before boot");
  runtime_gamepad_start();
+ dm_ss_register_toggle_cb(totk_savestates_toggle);
  /* Loader initialization resets the observer after view attachment. Rearm its
     touch-only consumer here, even when no physical controller is connected. */
  runtime_feedback_focus(atomic_load(&appActive));

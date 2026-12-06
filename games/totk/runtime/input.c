@@ -17,6 +17,8 @@ static pthread_mutex_t inputLock=PTHREAD_MUTEX_INITIALIZER;
 static unsigned char keys[128];static uint64_t pending;
 static uint32_t styles=1;static bool enabled,allowed=true;static int holdType;
 static int64_t sample;static uint64_t padSeen;
+static _Atomic int inputHeld;
+__attribute__((weak)) void dm_ss_check_pad_shortcut(uint64_t raw_buttons){(void)raw_buttons;}
 /* F/T/H/G map the D-pad left/up/right/down, keeping both analog-stick mappings independent. */
 static uint64_t button(unsigned code){switch(code){case 38:return 1;case 40:case 49:return 2;case 34:return 4;case 32:return 8;case 6:return 16;case 8:return 32;case 12:return 64;case 14:return 128;case 58:return 256;case 56:return 512;case 36:return 1024;case 48:case 53:return 2048;case 3:return 4096;case 17:return 8192;case 4:return 16384;case 5:return 32768;default:return 0;}}
 /* Real user input (a window key, a controller button, a stick pushed past half) stops TOTK_AUTOLOAD and is logged at most
@@ -60,19 +62,56 @@ static uint32_t style(const uint32_t *id){if(!id)runtime_fail("controller id poi
 static int pad_states(NpadState *out,int max,const uint32_t *id,uint32_t want_style);
 static int full_states(NpadState *out,int max,const uint32_t *id){return pad_states(out,max,id,1);}
 static int handheld_states(NpadState *out,int max,const uint32_t *id){return pad_states(out,max,id,2);}
-static int pad_states(NpadState *out,int max,const uint32_t *id,uint32_t want_style){if(max<=0)return 0;if(id)input_log(want_style==2?"handheld state":"full-key state",*id);if(!out||!id)runtime_fail("controller output pointer");pthread_mutex_lock(&inputLock);NpadState state={.sampling=++sample};if(enabled&&allowed&&*id==pad_id()&&want_style==pad_style()&&(styles&want_style)){
- state.attributes=1;for(unsigned i=0;i<128;i++)if(keys[i])state.buttons|=button(i);state.buttons|=pending;pending=0;
- state.lx=32767*((int)keys[2]-(int)keys[0]);state.ly=32767*((int)keys[13]-(int)keys[1]);state.rx=32767*((int)keys[124]-(int)keys[123]);state.ry=32767*((int)keys[126]-(int)keys[125]);
- RuntimeGamepadState pad;runtime_gamepad_read(&pad);state.buttons|=pad.buttons;
+void dm_input_hold(int on){
+ int v=on?1:0;
+ if(atomic_exchange(&inputHeld,v)==v)return;
+ pthread_mutex_lock(&inputLock);pending=0;pthread_mutex_unlock(&inputLock);
+ RuntimeGamepadState discard;runtime_gamepad_read(&discard);
+}
+void dm_input_peek(uint64_t *buttons,int32_t axes[4]){
+ uint64_t b=0;int32_t lx=0,ly=0,rx=0,ry=0;
+ pthread_mutex_lock(&inputLock);
+ for(unsigned i=0;i<128;i++)if(keys[i])b|=button(i);
+ b|=pending;if(atomic_load(&inputHeld))pending=0;
+ lx=32767*((int)keys[2]-(int)keys[0]);ly=32767*((int)keys[13]-(int)keys[1]);
+ rx=32767*((int)keys[124]-(int)keys[123]);ry=32767*((int)keys[126]-(int)keys[125]);
+ RuntimeGamepadState pad;runtime_gamepad_read(&pad);b|=pad.buttons;
+ if(abs(pad.lx)>abs(lx))lx=pad.lx;if(abs(pad.ly)>abs(ly))ly=pad.ly;
+ if(abs(pad.rx)>abs(rx))rx=pad.rx;if(abs(pad.ry)>abs(ry))ry=pad.ry;
 #if !TARGET_OS_IPHONE
- RuntimeGamepadState relay;totk_duo_scene_read(&relay);state.buttons|=relay.buttons;
- if(abs(relay.lx)>abs(state.lx))state.lx=relay.lx;if(abs(relay.ly)>abs(state.ly))state.ly=relay.ly;
- if(abs(relay.rx)>abs(state.rx))state.rx=relay.rx;if(abs(relay.ry)>abs(state.ry))state.ry=relay.ry;
+ RuntimeGamepadState relay;totk_duo_scene_read(&relay);b|=relay.buttons;
+ if(abs(relay.lx)>abs(lx))lx=relay.lx;if(abs(relay.ly)>abs(ly))ly=relay.ly;
+ if(abs(relay.rx)>abs(rx))rx=relay.rx;if(abs(relay.ry)>abs(ry))ry=relay.ry;
 #endif
- if(pad.buttons&~padSeen||abs(pad.lx)>16384||abs(pad.ly)>16384||abs(pad.rx)>16384||abs(pad.ry)>16384)user_input("controller");padSeen=pad.buttons;
- if(abs(pad.lx)>abs(state.lx))state.lx=pad.lx;if(abs(pad.ly)>abs(state.ly))state.ly=pad.ly;
- if(abs(pad.rx)>abs(state.rx))state.rx=pad.rx;if(abs(pad.ry)>abs(state.ry))state.ry=pad.ry;
- }*out=state;pthread_mutex_unlock(&inputLock);return 1;}
+ pthread_mutex_unlock(&inputLock);
+ dm_ss_check_pad_shortcut(b);
+ if(buttons)*buttons=b&0xffffull;
+ if(axes){axes[0]=lx;axes[1]=ly;axes[2]=rx;axes[3]=ry;}
+}
+void runtime_input_check_shortcut(uint64_t pad_buttons){
+ uint64_t b=pad_buttons;
+ pthread_mutex_lock(&inputLock);
+ for(unsigned i=0;i<128;i++)if(keys[i])b|=button(i);
+ pthread_mutex_unlock(&inputLock);
+ dm_ss_check_pad_shortcut(b);
+}
+static int pad_states(NpadState *out,int max,const uint32_t *id,uint32_t want_style){if(max<=0)return 0;if(id)input_log(want_style==2?"handheld state":"full-key state",*id);if(!out||!id)runtime_fail("controller output pointer");pthread_mutex_lock(&inputLock);NpadState state={.sampling=++sample};uint64_t shortcutBtns=0;int checkShortcut=0;if(enabled&&allowed&&*id==pad_id()&&want_style==pad_style()&&(styles&want_style)){
+ state.attributes=1;
+ if(!atomic_load(&inputHeld)){
+  for(unsigned i=0;i<128;i++)if(keys[i])state.buttons|=button(i);state.buttons|=pending;pending=0;
+  state.lx=32767*((int)keys[2]-(int)keys[0]);state.ly=32767*((int)keys[13]-(int)keys[1]);state.rx=32767*((int)keys[124]-(int)keys[123]);state.ry=32767*((int)keys[126]-(int)keys[125]);
+  RuntimeGamepadState pad;runtime_gamepad_read(&pad);state.buttons|=pad.buttons;
+#if !TARGET_OS_IPHONE
+  RuntimeGamepadState relay;totk_duo_scene_read(&relay);state.buttons|=relay.buttons;
+  if(abs(relay.lx)>abs(state.lx))state.lx=relay.lx;if(abs(relay.ly)>abs(state.ly))state.ly=relay.ly;
+  if(abs(relay.rx)>abs(state.rx))state.rx=relay.rx;if(abs(relay.ry)>abs(state.ry))state.ry=relay.ry;
+#endif
+  if(pad.buttons&~padSeen||abs(pad.lx)>16384||abs(pad.ly)>16384||abs(pad.rx)>16384||abs(pad.ry)>16384)user_input("controller");padSeen=pad.buttons;
+  if(abs(pad.lx)>abs(state.lx))state.lx=pad.lx;if(abs(pad.ly)>abs(state.ly))state.ly=pad.ly;
+  if(abs(pad.rx)>abs(state.rx))state.rx=pad.rx;if(abs(pad.ry)>abs(state.ry))state.ry=pad.ry;
+  shortcutBtns=state.buttons;checkShortcut=1;
+ }
+ }*out=state;pthread_mutex_unlock(&inputLock);if(checkShortcut)dm_ss_check_pad_shortcut(shortcutBtns);return 1;}
 static int disconnected_states(NpadState *out,int max,const uint32_t *id){if(id)input_log("joy-con state",*id);if(max<=0)return 0;if(!out)runtime_fail("controller output pointer");pthread_mutex_lock(&inputLock);*out=(NpadState){.sampling=++sample};pthread_mutex_unlock(&inputLock);return 1;}
 static void hold_type(int type){if(type<0||type>1)runtime_fail("invalid joy hold type");holdType=type;(void)holdType;}
 static void disconnect(const uint32_t *id){if(!id)runtime_fail("disconnect id");input_log("disconnect",*id);if(*id==pad_id()){   /* only the pad in use: in handheld mode TOTK disconnects player 1 */pthread_mutex_lock(&inputLock);allowed=false;pthread_mutex_unlock(&inputLock);runtime_input_clear();}}

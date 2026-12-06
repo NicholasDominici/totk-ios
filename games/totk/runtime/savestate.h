@@ -83,6 +83,12 @@ int dm_ss_load_now(int slot);
 typedef void (*dm_ss_notify_fn)(int slot, int is_load, int ok, const char *msg);
 void dm_ss_set_notify(dm_ss_notify_fn fn);
 
+/* Gamepad navigation & controller shortcut hooks (ZL + ZR + Minus toggles the strip) */
+void dm_ss_input_hold(int on);
+void dm_ss_input_peek(uint64_t *buttons, int32_t axes[4]);
+void dm_ss_register_toggle_cb(void (*cb)(void));
+void dm_ss_check_pad_shortcut(uint64_t raw_buttons);
+
 /* ---- Internal subsystem hooks ---- */
 
 /* Clock (time_host.c) */

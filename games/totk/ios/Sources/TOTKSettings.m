@@ -25,6 +25,7 @@
 
 @interface TOTKSettingsRoot : UITableViewController
 @property(nonatomic) BOOL supportsDeviceHaptics;
+@property(nonatomic,copy) void (^openSaveStates)(void);
 @end
 @implementation TOTKSettingsRoot
 - (void)viewDidLoad {
@@ -37,14 +38,26 @@
     TOTKSettingsNavigation *navigation=(TOTKSettingsNavigation *)self.navigationController;
     [navigation dismissViewControllerAnimated:YES completion:^{[navigation finish];}];
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {(void)tableView;return 1;}
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {(void)tableView;(void)section;return 3;}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {(void)tableView;return self.openSaveStates ? 2 : 1;}
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    (void)tableView;
+    if (self.openSaveStates && section == 0) return 1;
+    return 3;
+}
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    (void)tableView;(void)section;
+    (void)tableView;
+    if (self.openSaveStates && section == 0) return nil;
     return self.supportsDeviceHaptics?@"Changes apply when you close settings.":@"Device haptics are unavailable on this device. Gyro changes apply when you close settings.";
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)path {
     (void)tableView;
+    if (self.openSaveStates && path.section == 0) {
+        UITableViewCell *cell=[[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+        cell.textLabel.text=@"Save States";
+        cell.imageView.image=[UIImage systemImageNamed:@"square.stack.3d.up.fill"];
+        cell.accessoryType=UITableViewCellAccessoryDisclosureIndicator;
+        return cell;
+    }
     NSArray *titles=@[@"Gyro",@"Device haptics",@"Also with controller"];
     NSArray *keys=@[TOTK_SIMPLE_GYRO_KEY,TOTK_SIMPLE_HAPTICS_KEY,TOTK_SIMPLE_WITH_CONTROLLER_KEY];
     NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;NSString *key=keys[path.row];
@@ -59,11 +72,27 @@
     }] forControlEvents:UIControlEventValueChanged];
     cell.accessoryView=control;return cell;
 }
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)path {
+    [tableView deselectRowAtIndexPath:path animated:YES];
+    if (self.openSaveStates && path.section == 0) {
+        void (^openSS)(void) = self.openSaveStates;
+        TOTKSettingsNavigation *navigation=(TOTKSettingsNavigation *)self.navigationController;
+        [navigation dismissViewControllerAnimated:YES completion:^{
+            [navigation finish];
+            if (openSS) openSS();
+        }];
+    }
+}
 @end
 
-UIViewController *TOTKSettingsPresentation(void (^completion)(void)) {
+UIViewController *TOTKSettingsPresentationWithSaveStates(void (^completion)(void), void (^openSaveStates)(void)) {
     TOTKSettingsRoot *root=[[TOTKSettingsRoot alloc] initWithStyle:UITableViewStyleInsetGrouped];
+    root.openSaveStates=openSaveStates;
     TOTKSettingsNavigation *navigation=[[TOTKSettingsNavigation alloc] initWithRootViewController:root];
     navigation.finished=completion;navigation.modalPresentationStyle=UIModalPresentationFormSheet;
     return navigation;
+}
+
+UIViewController *TOTKSettingsPresentation(void (^completion)(void)) {
+    return TOTKSettingsPresentationWithSaveStates(completion, nil);
 }

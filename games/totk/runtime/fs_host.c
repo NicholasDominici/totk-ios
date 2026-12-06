@@ -7,6 +7,7 @@
 #include "autoload.h"
 #include "runtime.h"
 #include "fs_host.h"
+#include "savestate.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -15,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdatomic.h>
+#include <sys/clonefile.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <TargetConditionals.h>
@@ -396,4 +398,142 @@ void *runtime_fs_host_override(const char *name) {
     };
     for (size_t i = 0; i < sizeof map / sizeof *map; i++) if (!strcmp(name, map[i].name)) return map[i].fn;
     return NULL;
+}
+
+/* ---------- Save state APFS save-directory snapshot / restore ---------- */
+static void ss_rm_tree(const char *path) {
+    struct stat st;
+    if (lstat(path, &st)) return;
+    if (!S_ISDIR(st.st_mode)) { unlink(path); return; }
+    DIR *d = opendir(path);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char child[1400];
+        snprintf(child, sizeof child, "%s/%s", path, e->d_name);
+        ss_rm_tree(child);
+    }
+    closedir(d);
+    rmdir(path);
+}
+
+static int ss_copy_tree(const char *src, const char *dst) {
+    struct stat st;
+    if (lstat(src, &st)) return 0;
+    if (!clonefile(src, dst, 0)) return 1;   /* APFS zero-copy instant directory/file clone */
+    if (S_ISDIR(st.st_mode)) {
+        if (mkdir(dst, 0755) && errno != EEXIST) return 0;
+        DIR *d = opendir(src);
+        if (!d) return 0;
+        struct dirent *e;
+        int ok = 1;
+        while ((e = readdir(d))) {
+            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+            char sc[1400], dc[1400];
+            snprintf(sc, sizeof sc, "%s/%s", src, e->d_name);
+            snprintf(dc, sizeof dc, "%s/%s", dst, e->d_name);
+            if (!ss_copy_tree(sc, dc)) { ok = 0; break; }
+        }
+        closedir(d);
+        return ok;
+    }
+    int in = open(src, O_RDONLY);
+    if (in < 0) return 0;
+    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (out < 0) { close(in); return 0; }
+    uint8_t buf[65536];
+    ssize_t n;
+    int ok = 1;
+    while ((n = read(in, buf, sizeof buf)) > 0) {
+        if (write(out, buf, (size_t)n) != n) { ok = 0; break; }
+    }
+    if (n < 0) ok = 0;
+    close(in); close(out);
+    return ok;
+}
+
+static int ss_find_save_dir(char *out, size_t n) {
+    pthread_mutex_lock(&lock);
+    for (int i = 0; i < 16; i++) {
+        if (mounts[i].kind == M_SAVE && mounts[i].root[0]) {
+            snprintf(out, n, "%s", mounts[i].root);
+            pthread_mutex_unlock(&lock);
+            return 1;
+        }
+    }
+    if (save_root[0]) {
+        snprintf(out, n, "%s", save_root);
+        pthread_mutex_unlock(&lock);
+        return 1;
+    }
+    pthread_mutex_unlock(&lock);
+    const char *env = getenv("TOTK_PROFILE_DIR");
+    if (env && *env) {
+        snprintf(out, n, "%s/save", env);
+        return 1;
+    }
+    return 0;
+}
+
+int dm_fs_ss_save(const char *slot_dir) {
+    if (!slot_dir || !*slot_dir) return 1;
+    char save_dir[1024];
+    if (!ss_find_save_dir(save_dir, sizeof save_dir)) return 1;
+    struct stat st;
+    if (stat(save_dir, &st) || !S_ISDIR(st.st_mode)) return 1;
+    char dst[1200];
+    snprintf(dst, sizeof dst, "%s/save_snap", slot_dir);
+#if TARGET_OS_IOS
+    pthread_mutex_lock(&snapshot_lock);
+#endif
+    ss_rm_tree(dst);
+    int ok = ss_copy_tree(save_dir, dst);
+#if TARGET_OS_IOS
+    pthread_mutex_unlock(&snapshot_lock);
+#endif
+    return ok;
+}
+
+int dm_fs_ss_restore(const char *slot_dir) {
+    if (!slot_dir || !*slot_dir) return 1;
+    char save_dir[1024], src[1200];
+    if (!ss_find_save_dir(save_dir, sizeof save_dir)) return 1;
+    snprintf(src, sizeof src, "%s/save_snap", slot_dir);
+    struct stat st;
+    if (stat(src, &st) || !S_ISDIR(st.st_mode)) return 1;
+#if TARGET_OS_IOS
+    pthread_mutex_lock(&snapshot_lock);
+#endif
+    DIR *d = opendir(save_dir);
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d))) {
+            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+            char child[1400];
+            snprintf(child, sizeof child, "%s/%s", save_dir, e->d_name);
+            ss_rm_tree(child);
+        }
+        closedir(d);
+    } else {
+        mkdir(save_dir, 0700);
+    }
+    DIR *sd = opendir(src);
+    int ok = 0;
+    if (sd) {
+        ok = 1;
+        struct dirent *e;
+        while ((e = readdir(sd))) {
+            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+            char sc[1400], dc[1400];
+            snprintf(sc, sizeof sc, "%s/%s", src, e->d_name);
+            snprintf(dc, sizeof dc, "%s/%s", save_dir, e->d_name);
+            if (!ss_copy_tree(sc, dc)) { ok = 0; break; }
+        }
+        closedir(sd);
+    }
+#if TARGET_OS_IOS
+    pthread_mutex_unlock(&snapshot_lock);
+#endif
+    return ok;
 }

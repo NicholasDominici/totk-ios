@@ -6,6 +6,7 @@ The game's ARM64 code runs directly on the device. A small host implements the S
 
 ## What works
 
+- **Save States**: minimal floating bottom-strip screenshot overlay over the live game (tap a screenshot to resume, tap `+` to save, press and hold to overwrite or delete, tap the live game above to dismiss). Captures and restores ARM64 guest threads, LZ4-compressed resident guest memory in-place (preserving zero-copy Metal pools), guest clock, Metal render-target/GPU-writable VRAM textures, and APFS `clonefile` save snapshots; accessible via in-game Settings (`Save States`) on iOS/iPadOS/Duo and the `States` menu (`⌘⇧L`) on macOS.
 - iPad: full-screen 4:3, starting at **1920 × 1440**.
 - iPhone: a **1920 × 1080** canvas fitted to the 239:110 display profile.
 - The iPad/Duo build follows landscape scene changes from 1:1 through 16:9 with paired camera, viewport and proportionate HUD updates. Unsupported layouts or scene shapes use a verified 4:3 fit. The wide-phone build keeps its separate 239:110 preparation. See [live geometry and evidence limits](docs/live-display.md).

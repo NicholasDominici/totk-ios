@@ -1,5 +1,6 @@
 /* Native ARM64 module loader. Guest images and generated metadata stay local. */
 #include "runtime.h"
+#include "savestate.h"
 #include "totk_ui_lang.h"
 #include <TargetConditionals.h>
 #include <dlfcn.h>
@@ -121,6 +122,29 @@ int runtime_module_query(uint64_t address,uint64_t *base,uint64_t *size,unsigned
   *base=start+lo;*size=hi-lo;*state=data?4:3;*permission=perm&7;*attribute=perm&16;return 1;
  }
  return 0;
+}
+int runtime_module_ss_enum_spans(dm_ss_mem_span_t *out,int max_spans){
+ int n=0;
+ pthread_mutex_lock(&module_permission_lock);
+ for(unsigned i=0;i<NM&&n<max_spans;i++){
+  Module *m=&modules[i];if(!m->base)continue;
+  uint64_t lo=m->data_off&~0x3fffULL,hi=m->key_off&~0x3fffULL;
+  uint64_t run_start=0;int in_run=0;
+  for(uint64_t off=lo;off<hi;off+=0x4000){
+   unsigned combined=0;for(unsigned p=0;p<4;p++)combined|=module_page_permission(i,off+p*4096);
+   int writable=((combined&2)!=0)&&((combined&4)==0);
+   if(writable){if(!in_run){run_start=off;in_run=1;}}
+   else if(in_run){
+    if(n<max_spans)out[n++]=(dm_ss_mem_span_t){(uintptr_t)(m->base+run_start),(size_t)(off-run_start),1};
+    in_run=0;
+   }
+  }
+  if(in_run&&n<max_spans)out[n++]=(dm_ss_mem_span_t){(uintptr_t)(m->base+run_start),(size_t)(hi-run_start),1};
+  size_t extra_off=page_up(m->file_size);
+  if(m->size>extra_off&&n<max_spans)out[n++]=(dm_ss_mem_span_t){(uintptr_t)(m->base+extra_off),m->size-extra_off,1};
+ }
+ pthread_mutex_unlock(&module_permission_lock);
+ return n;
 }
 void runtime_describe_address(uint64_t a,char *out,size_t n){for(unsigned i=0;i<NM;i++)if(a>=(uintptr_t)modules[i].base&&a<(uintptr_t)modules[i].base+modules[i].size){snprintf(out,n,"%s+0x%llx",modules[i].name,(unsigned long long)(a-(uintptr_t)modules[i].base));return;}Dl_info di;if(dladdr((void *)(uintptr_t)a,&di)&&di.dli_sname){snprintf(out,n,"%s+0x%llx",di.dli_sname,(unsigned long long)(a-(uintptr_t)di.dli_saddr));return;}snprintf(out,n,"0x%llx",(unsigned long long)a);}
 /* Guest frame-pointer chain. Guest threads run on guest stacks (not the host pthread stack), so frames are read with
@@ -295,13 +319,22 @@ static void thread_cleanup(void) {
  ThreadEnvironment *e=pthread_getspecific(environment_key);pthread_setspecific(environment_key,NULL);
  for(unsigned i=0;i<4;i++)pthread_setspecific(runtime_keys[i],NULL);environment_destroy(e);
 }
+int runtime_thread_env_buffers(void **tls_out,size_t *tls_len_out,void **tlr_out,size_t *tlr_len_out) {
+ ThreadEnvironment *e=environment_key?pthread_getspecific(environment_key):NULL;
+ if(!e)return 0;
+ if(tls_out)*tls_out=e->tls;
+ if(tls_len_out)*tls_len_out=e->tls?8192:0;
+ if(tlr_out)*tlr_out=e->tlr;
+ if(tlr_len_out)*tlr_len_out=e->tlr?0x200:0;
+ return 1;
+}
 uint64_t runtime_now_ns(void) {mach_timebase_info_data_t tb;mach_timebase_info(&tb);return (uint64_t)((__uint128_t)mach_absolute_time()*tb.numer/tb.denom);}
 void runtime_dispatch(uint64_t ret,uint64_t *regs) {
  for(unsigned i=0;i<NM;i++)for(unsigned j=0;j<modules[i].ngate;j++) {
   const Gate *g=&modules[i].gates[j];if((uintptr_t)modules[i].base+g->ret!=ret)continue;
-  if(g->timer){mach_timebase_info_data_t tb;mach_timebase_info(&tb);__uint128_t ns=(__uint128_t)mach_absolute_time()*tb.numer/tb.denom;
+  if(g->timer){__uint128_t ns=runtime_guest_now_ns();
    need(g->arg<31&&g->arg!=18,"timer target register");regs[g->arg]=(uint64_t)(ns*12/625);__atomic_fetch_add(&timer_calls,1,__ATOMIC_RELAXED);return;}
-  __atomic_fetch_add(&svc_calls,1,__ATOMIC_RELAXED);runtime_svc(g->arg,regs,modules[i].name,g->original);return;
+  __atomic_fetch_add(&svc_calls,1,__ATOMIC_RELAXED);thr_svc_enter(regs,ret);runtime_svc(g->arg,regs,modules[i].name,g->original);thr_svc_leave();return;
  }
  runtime_fail("unknown gate return address");
 }
@@ -434,6 +467,7 @@ void runtime_startup_checkpoint(uintptr_t caller) {
 static void module_finis(void) { runtime_fail("guest exited: module finalizers not yet implemented"); }
 static void boot(void) {
  fprintf(stderr,"[totk] game version %s\n", TOTK_GAME_VERSION);
+ dm_ss_init(NULL,"0100F2C0115B6000","The Legend of Zelda: Tears of the Kingdom");
  runtime_boot_status(TOTK_UI("启动游戏运行环境","Starting the game runtime"),TOTK_UI("连接游戏代码与 macOS 系统服务","Connecting the game code to macOS system services"));
  runtime_thread_init();uint32_t main_handle=svc_thread_main_init();
  fprintf(stderr,"[totk] ENTER original nn::init::Start sdk+0xfa060\n");

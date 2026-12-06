@@ -11515,6 +11515,10 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
     PD("X ser=%llu%s", t->serial, interp >= 0 ? " (MetalFX interpolated frame before it)" : "");
     id<MTLTexture> src = interp >= 0 ? mfx_output(interp) : tex_mtl(t);   // TOTK_MFX: the interpolated frame shown one tick before this game frame
     if (!src) { RED_ONCE(8, "出图贴图建不出 MTLTexture"); return 0; }
+    if (interp < 0) {
+        extern void mtl_ss_note_present_tex(id<MTLTexture> tex, const int crop[4]);
+        mtl_ss_note_present_tex(src, crop);
+    }
     if (interp < 0) anom_present(src, frame);   // TOTK_ANOMALY
     /* One-frame temporal fallback (TOTK_FLASH_GUARD=1, off by default): a same-queue readback of the picture's centre
        before the drawable is encoded; on an abrupt colour jump the previous good picture is shown again, at most twice
@@ -13640,3 +13644,48 @@ int mtl_probe_arg_epoch(void) {
 
 #include "nvn_pool_retire_probe.h"
 #include "nvn_cube_group_probe.h"
+
+/* Save-state helpers exposed to nvn_savestate.m */
+void mtl_ss_device_and_queue(id<MTLDevice> *dev_out, id<MTLCommandQueue> *q_out) {
+    if (!g_dev) mtl_init();
+    if (dev_out) *dev_out = g_dev;
+    if (q_out) *q_out = g_q;
+}
+void mtl_ss_invalidate_after_restore(void) {
+    ser_bump(0);
+    args_dirty_all();
+}
+void own_ss_enum_live_textures(void (*cb)(id<MTLTexture> tex, void *ctx), void *ctx) {
+    if (!cb) return;
+    pthread_mutex_lock(&g_smu);
+    CFMutableSetRef seen = CFSetCreateMutable(NULL, 0, NULL);
+    for (uint32_t i = 0; i < g_by_serial.cap; i++) {
+        void *v = g_by_serial.vals[i];
+        if (!v) continue;
+        id obj = (__bridge id)v;
+        id<MTLTexture> tex = nil;
+        if ([obj conformsToProtocol:@protocol(MTLTexture)]) {
+            tex = (id<MTLTexture>)obj;
+        } else if ([obj isKindOfClass:[NvPkg class]]) {
+            NvPkg *pkg = (NvPkg *)obj;
+            if (pkg->owned && pkg->tex) tex = pkg->tex;
+        }
+        if (tex) {
+            const void *ptr = (__bridge const void *)tex;
+            if (!CFSetContainsValue(seen, ptr)) {
+                CFSetAddValue(seen, ptr);
+                cb(tex, ctx);
+            }
+        }
+    }
+    for (uint32_t i = 0; i < g_by_storage.cap; i++) {
+        stor_ent *e = (stor_ent *)g_by_storage.vals[i];
+        if (!e || !e->tex) continue;
+        if (!CFSetContainsValue(seen, e->tex)) {
+            CFSetAddValue(seen, e->tex);
+            cb((__bridge id<MTLTexture>)e->tex, ctx);
+        }
+    }
+    CFRelease(seen);
+    pthread_mutex_unlock(&g_smu);
+}

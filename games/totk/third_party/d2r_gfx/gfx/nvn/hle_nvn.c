@@ -1849,6 +1849,7 @@ void dm_gfx_suspend(int on) {
     pthread_mutex_unlock(&g_susp_mu);
     if (on) { x_drain(); mtl_drain(); LOG("[nvn] 图形挂起：在途 GPU 工作已清空"); } else LOG("[nvn] 图形恢复");
 }
+void nvn_ss_drain_queue(void) { x_drain(); }
 _Atomic int dm_submit_busy;   // TOTK diagnostic: submissions being replayed (runtime/gfx_bridge.c write watch)
 // ---------- TOTK: translation thread (TOTK_ASYNC_REPLAY=1) ----------
 // Submits and presents are queued in order to one translation thread; the game thread records them and returns, so game
@@ -2721,4 +2722,5 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     if (f >= 8 && slow_on()) slow_emit(f - 8);
     prev_out = now_ns();
     totk_tl(TL_PRES_OUT, 0, 0);
+    { __attribute__((weak)) extern void dm_ss_present_safepoint(void); if (dm_ss_present_safepoint) dm_ss_present_safepoint(); }
 }

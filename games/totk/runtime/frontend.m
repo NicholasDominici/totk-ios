@@ -10,6 +10,7 @@
 #include "game_version.h"
 #include "totk_ui_lang.h"
 #include "../third_party/d2r_gfx/gfx/nvn/totk_mfx_mode.h"
+#include "savestate_mac.h"
 int mfxup_output_enabled(void);
 static NSWindow *window;
 uint64_t dm_nvn_frame_count(void);   /* gfx/nvn/hle_nvn.c: game frames presented so far */
@@ -203,7 +204,14 @@ static void front_install_menu(void){
  NSMenuItem *appItem=[NSMenuItem new];appItem.submenu=appMenu;[menu addItem:appItem];
  NSMenuItem *quit=[[NSMenuItem alloc] initWithTitle:@(TOTK_UI("退出 Tears of the Kingdom","Quit Tears of the Kingdom")) action:@selector(performClose:) keyEquivalent:@"q"];
  quit.keyEquivalentModifierMask=NSEventModifierFlagCommand;quit.target=window;
- [appMenu addItem:quit];NSApp.mainMenu=menu;
+ [appMenu addItem:quit];
+ g_ss_target=[DmSaveStatesMenuTarget new];
+ NSMenu *statesMenu=[[NSMenu alloc] initWithTitle:@"States"];
+ NSMenuItem *ssItem=[statesMenu addItemWithTitle:@"Save States…" action:@selector(openGallery:) keyEquivalent:@"l"];
+ ssItem.keyEquivalentModifierMask=NSEventModifierFlagCommand|NSEventModifierFlagShift;
+ ssItem.target=g_ss_target;
+ NSMenuItem *statesItem=[NSMenuItem new];statesItem.submenu=statesMenu;[menu addItem:statesItem];
+ NSApp.mainMenu=menu;
 }
 static void *guest_main(void *callback){@autoreleasepool{((void(*)(void))callback)();}return NULL;}
 void runtime_front_run(void(*callback)(void)){

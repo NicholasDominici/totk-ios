@@ -3,8 +3,10 @@
    counts seconds of host continuous time with one source id per process. ClockSnapshot uses the public
    0xD0-byte layout because game code may read its fields through inline accessors. */
 #include "runtime.h"
+#include "savestate.h"
 #include <mach/mach_time.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,14 +32,85 @@ static int initialized;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static void make_source(void) { arc4random_buf(source_id, sizeof source_id); }
 
+static pthread_mutex_t g_ss_clk_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int g_ss_clk_frozen;
+static _Atomic uint64_t g_ss_clk_frozen_ns;
+static _Atomic int64_t g_ss_clk_lag_ns;
+static _Atomic int64_t g_ss_steady_off_s;
+static _Atomic int64_t g_ss_posix_off_s;
+static _Atomic uint64_t g_ss_frame_count;
+
+__attribute__((weak)) uint64_t dm_nvn_frame_count(void) { return atomic_load_explicit(&g_ss_frame_count, memory_order_relaxed); }
+
+static uint64_t host_mono_ns(void) {
+    mach_timebase_info_data_t tb; mach_timebase_info(&tb);
+    return (uint64_t)((__uint128_t)mach_absolute_time() * tb.numer / tb.denom);
+}
+
+uint64_t runtime_guest_now_ns(void) {
+    if (atomic_load_explicit(&g_ss_clk_frozen, memory_order_acquire))
+        return atomic_load_explicit(&g_ss_clk_frozen_ns, memory_order_relaxed);
+    uint64_t now = host_mono_ns();
+    int64_t lag = atomic_load_explicit(&g_ss_clk_lag_ns, memory_order_relaxed);
+    if (lag >= 0) return now > (uint64_t)lag ? now - (uint64_t)lag : 0;
+    return now + (uint64_t)(-lag);
+}
+
+void runtime_clock_freeze_savestate(int on) {
+    pthread_mutex_lock(&g_ss_clk_mu);
+    int cur = atomic_load_explicit(&g_ss_clk_frozen, memory_order_relaxed);
+    if (on && !cur) {
+        uint64_t gnow = runtime_guest_now_ns();
+        atomic_store_explicit(&g_ss_clk_frozen_ns, gnow, memory_order_relaxed);
+        atomic_store_explicit(&g_ss_clk_frozen, 1, memory_order_release);
+    } else if (!on && cur) {
+        uint64_t fns = atomic_load_explicit(&g_ss_clk_frozen_ns, memory_order_relaxed);
+        uint64_t hnow = host_mono_ns();
+        atomic_store_explicit(&g_ss_clk_lag_ns, (int64_t)(hnow - fns), memory_order_relaxed);
+        atomic_store_explicit(&g_ss_clk_frozen, 0, memory_order_release);
+    }
+    pthread_mutex_unlock(&g_ss_clk_mu);
+}
+
 static int64_t steady_seconds(void) {
     mach_timebase_info_data_t tb; mach_timebase_info(&tb);
-    return (int64_t)((__uint128_t)mach_continuous_time() * tb.numer / tb.denom / 1000000000u);
+    int64_t raw = (int64_t)((__uint128_t)mach_continuous_time() * tb.numer / tb.denom / 1000000000u);
+    return raw + atomic_load_explicit(&g_ss_steady_off_s, memory_order_relaxed);
 }
 static SteadyClockTimePoint steady_now(void) { pthread_once(&once, make_source); SteadyClockTimePoint p = {steady_seconds(), {0}}; memcpy(p.source, source_id, 16); return p; }
 static int64_t posix_now(void) {
     static long off = -1; if (off < 0) { const char *e = getenv("TOTK_TIME_OFFSET"); off = e ? atol(e) : 0; if (off < 0) off = 0; }   /* diagnostic: shift the clock the game sees (seconds) */
-    return (int64_t)time(NULL) + off;
+    return (int64_t)time(NULL) + off + atomic_load_explicit(&g_ss_posix_off_s, memory_order_relaxed);
+}
+
+void dm_clock_ss_save(dm_ss_clock_state_t *out) {
+    if (!out) return;
+    pthread_mutex_lock(&g_ss_clk_mu);
+    out->guest_ns = runtime_guest_now_ns();
+    out->frame_count = dm_nvn_frame_count();
+    out->steady_s = steady_seconds();
+    out->posix_s = posix_now();
+    pthread_mutex_unlock(&g_ss_clk_mu);
+}
+
+void dm_clock_ss_restore(const dm_ss_clock_state_t *st) {
+    if (!st) return;
+    pthread_mutex_lock(&g_ss_clk_mu);
+    atomic_store_explicit(&g_ss_frame_count, st->frame_count, memory_order_relaxed);
+    if (atomic_load_explicit(&g_ss_clk_frozen, memory_order_relaxed)) {
+        atomic_store_explicit(&g_ss_clk_frozen_ns, st->guest_ns, memory_order_relaxed);
+    } else {
+        uint64_t hnow = host_mono_ns();
+        atomic_store_explicit(&g_ss_clk_lag_ns, (int64_t)(hnow - st->guest_ns), memory_order_relaxed);
+    }
+    mach_timebase_info_data_t tb; mach_timebase_info(&tb);
+    int64_t raw_steady = (int64_t)((__uint128_t)mach_continuous_time() * tb.numer / tb.denom / 1000000000u);
+    atomic_store_explicit(&g_ss_steady_off_s, st->steady_s - raw_steady, memory_order_relaxed);
+    int64_t base_posix = (int64_t)time(NULL);
+    const char *e = getenv("TOTK_TIME_OFFSET");
+    long env_off = e ? atol(e) : 0; if (env_off < 0) env_off = 0;
+    atomic_store_explicit(&g_ss_posix_off_s, st->posix_s - (base_posix + env_off), memory_order_relaxed);
+    pthread_mutex_unlock(&g_ss_clk_mu);
 }
 
 static unsigned initialize(void) { initialized = 1; pthread_once(&once, make_source); return 0; }

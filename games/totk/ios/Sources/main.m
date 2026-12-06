@@ -21,8 +21,10 @@
 #import "touch_pad.h"
 #import "TOTKCloudSave.h"
 #import "TOTKSettings.h"
+#import "TOTKSaveStatesOverlay.h"
 #import "DmFPSOverlay.h"
 #include "fps_overlay.h"
+#include "savestate.h"
 
 int totk_host_main(int argc, char **argv);
 void runtime_ios_attach_layer(CAMetalLayer *layer, UIView *host);
@@ -167,12 +169,26 @@ void runtime_shortcut_help_toggle(void) {}
     if(self.presentedViewController || self.touchPad.isSuspended)return NO;
     self.touchPad.suspended=YES;runtime_ios_settings_open(1);
     __weak TOTKGameController *weakSelf=self;
-    UIViewController *settings=TOTKSettingsPresentation(^{
+    UIViewController *settings=TOTKSettingsPresentationWithSaveStates(^{
         TOTKGameController *controller=weakSelf;if(!controller)return;
         [controller.touchPad reloadPreferences];controller.touchPad.suspended=NO;
         runtime_ios_settings_open(0);
+    }, ^{
+        [weakSelf openSaveStates];
     });
     [self presentViewController:settings animated:YES completion:nil];return YES;
+}
+- (void)openSaveStates {
+    if (self.presentedViewController) return;
+    /* Keep the live game running beneath the floating strip so nvnQueuePresentTexture
+       executes save/load safepoints immediately, while suspending touch buttons. */
+    self.touchPad.suspended = YES;
+    TOTKSaveStatesOverlayController *overlay = [TOTKSaveStatesOverlayController new];
+    __weak TOTKGameController *weakSelf = self;
+    overlay.onDismiss = ^{
+        weakSelf.touchPad.suspended = NO;
+    };
+    [self presentViewController:overlay animated:YES completion:nil];
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
@@ -234,7 +250,10 @@ void runtime_shortcut_help_toggle(void) {}
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,NSUserDomainMask,YES).firstObject;
     NSString *res = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"GameData"];
-    for (NSString *name in @[@"save", @"temp", @"shader-cache", @"game-slot"]) [fm createDirectoryAtPath:[docs stringByAppendingPathComponent:name] withIntermediateDirectories:YES attributes:nil error:nil];
+    for (NSString *name in @[@"save", @"savestates", @"temp", @"shader-cache", @"game-slot"]) [fm createDirectoryAtPath:[docs stringByAppendingPathComponent:name] withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *ssDir = [docs stringByAppendingPathComponent:@"savestates/0100F2C0115B6000"];
+    setenv("TOTK_SAVESTATE_DIR", ssDir.fileSystemRepresentation, 1);
+    dm_ss_init(ssDir.fileSystemRepresentation, "0100F2C0115B6000", "The Legend of Zelda: Tears of the Kingdom");
     NSString *log = [docs stringByAppendingPathComponent:@"log.txt"];
     if (freopen(log.fileSystemRepresentation,"w",stderr)) setvbuf(stderr,NULL,_IOLBF,0);
     // Display profiles pair their signed camera/UI patches with device-local resolution preferences.

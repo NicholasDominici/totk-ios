@@ -1,5 +1,6 @@
 /* Horizon services reached by the current TOTK startup. Unknown operations fail. */
 #include "runtime.h"
+#include "savestate.h"
 #include <TargetConditionals.h>
 #include "ipc.h"
 #include <mach/mach.h>
@@ -379,4 +380,200 @@ uint64_t runtime_svc(unsigned num,uint64_t *r,const char *module,uint64_t offset
  case 0x0b:{int64_t ns=(int64_t)r[0];if(ns>0){struct timespec t={ns/1000000000,ns%1000000000};nanosleep(&t,NULL);}r[0]=0;return 0;}
  default:fprintf(stderr,"[totk] unimplemented SVC 0x%x at %s+%#llx\n",num,module,(unsigned long long)offset);if(num==0x1f)fprintf(stderr,"[totk] named port %.12s\n",(const char *)(uintptr_t)r[1]);runtime_trace_guest(r[29],r[30]);runtime_fail("system service not implemented");return 0;
  }
+}
+
+/* ---------- Save State guest memory span enumeration & SVC mapping save/restore ---------- */
+static void ss_emit_carved(dm_ss_mem_span_t *out, int *cnt, int max_spans, uintptr_t lo, uintptr_t hi, uint32_t kind) {
+ if (lo >= hi || *cnt >= max_spans) return;
+ typedef struct { uintptr_t a, b; } iv_t;
+ iv_t list[512]; int n = 1;
+ list[0] = (iv_t){lo, hi};
+ for (unsigned k = 0; k < nstack_maps && n > 0; k++) {
+  uintptr_t slo = (uintptr_t)((stack_maps[k].src + 0x3fffULL) & ~0x3fffULL);
+  uintptr_t shi = (uintptr_t)((stack_maps[k].src + stack_maps[k].size) & ~0x3fffULL);
+  if (shi <= slo) continue;
+  for (int i = 0; i < n; ) {
+   if (shi <= list[i].a || slo >= list[i].b) { i++; continue; }
+   uintptr_t a = list[i].a, b = list[i].b;
+   if (slo > a && shi < b) {
+    list[i].b = slo;
+    if (n < 512) list[n++] = (iv_t){shi, b};
+    i++;
+   } else if (slo > a) {
+    list[i].b = slo; i++;
+   } else if (shi < b) {
+    list[i].a = shi; i++;
+   } else {
+    list[i] = list[--n];
+   }
+  }
+ }
+ for (int i = 0; i < n && *cnt < max_spans; i++) {
+  if (list[i].b > list[i].a) out[(*cnt)++] = (dm_ss_mem_span_t){list[i].a, (size_t)(list[i].b - list[i].a), kind};
+ }
+}
+
+int dm_svc_ss_enum_spans(dm_ss_mem_span_t *out, int max_spans) {
+ if (!out || max_spans <= 0) return 0;
+ int cnt = 0;
+ pthread_mutex_lock(&memory_lock);
+ if (heap && heap_size > 0) {
+  ss_emit_carved(out, &cnt, max_spans, (uintptr_t)heap, (uintptr_t)heap + heap_size, 2);
+ }
+ for (unsigned i = 0; i < nstack_maps && cnt < max_spans; i++) {
+  uintptr_t lo = (uintptr_t)(stack_maps[i].dst & ~0x3fffULL);
+  uintptr_t hi = (uintptr_t)((stack_maps[i].dst + stack_maps[i].size + 0x3fffULL) & ~0x3fffULL);
+  if (hi > lo) out[cnt++] = (dm_ss_mem_span_t){lo, (size_t)(hi - lo), 3};
+ }
+ if (alias_space && alias_len > 0) {
+  size_t host_pages = (size_t)(alias_len / 0x4000ULL);
+  int in_run = 0;
+  size_t run_lo = 0;
+  for (size_t hp = 0; hp < host_pages; hp++) {
+   size_t p = hp * 4;
+   int mapped = alias_pages[p] | alias_pages[p + 1] | alias_pages[p + 2] | alias_pages[p + 3];
+   if (mapped) {
+    if (!in_run) { run_lo = hp; in_run = 1; }
+   } else if (in_run) {
+    ss_emit_carved(out, &cnt, max_spans, ALIAS_START + run_lo * 0x4000ULL, ALIAS_START + hp * 0x4000ULL, 4);
+    in_run = 0;
+   }
+  }
+  if (in_run) ss_emit_carved(out, &cnt, max_spans, ALIAS_START + run_lo * 0x4000ULL, ALIAS_START + host_pages * 0x4000ULL, 4);
+ }
+ pthread_mutex_unlock(&memory_lock);
+ return cnt;
+}
+
+int dm_svc_ss_save(dm_ss_svc_state_t *out) {
+ if (!out) return 0;
+ memset(out, 0, sizeof *out);
+ pthread_mutex_lock(&memory_lock);
+ out->heap_size = heap_size;
+ out->alias_bytes = alias_bytes;
+ out->nstack_maps = nstack_maps;
+ if (nstack_maps > 0) {
+  out->stack_maps_bytes = (size_t)nstack_maps * sizeof(StackMap);
+  out->stack_maps_copy = malloc(out->stack_maps_bytes);
+  if (!out->stack_maps_copy) { pthread_mutex_unlock(&memory_lock); return 0; }
+  memcpy(out->stack_maps_copy, stack_maps, out->stack_maps_bytes);
+ }
+ if (alias_space && alias_len > 0) {
+  size_t total_4k = (size_t)(alias_len / 4096ULL);
+  size_t hi = 0;
+  for (size_t i = total_4k; i > 0; i--) {
+   if (alias_pages[i - 1] || alias_stale[i - 1]) { hi = i; break; }
+  }
+  if (hi > 0) {
+   size_t words = (hi + 63) / 64;
+   out->alias_page_count = (uint32_t)hi;
+   out->alias_pages_bits = calloc(words, sizeof(uint64_t));
+   out->alias_stale_bits = calloc(words, sizeof(uint64_t));
+   if (!out->alias_pages_bits || !out->alias_stale_bits) {
+    pthread_mutex_unlock(&memory_lock);
+    dm_svc_ss_free(out);
+    return 0;
+   }
+   for (size_t i = 0; i < hi; i++) {
+    if (alias_pages[i]) out->alias_pages_bits[i >> 6] |= UINT64_C(1) << (i & 63);
+    if (alias_stale[i]) out->alias_stale_bits[i >> 6] |= UINT64_C(1) << (i & 63);
+   }
+  }
+ }
+ pthread_mutex_unlock(&memory_lock);
+ return 1;
+}
+
+int dm_svc_ss_restore(const dm_ss_svc_state_t *st) {
+ if (!st) return 0;
+ pthread_mutex_lock(&memory_lock);
+
+ /* 1. Unprotect any currently-protected moved-stack sources before reconciling heap & alias */
+ for (unsigned i = 0; i < nstack_maps; i++) {
+  uint64_t slo = (stack_maps[i].src + 0x3fffULL) & ~0x3fffULL;
+  uint64_t shi = (stack_maps[i].src + stack_maps[i].size) & ~0x3fffULL;
+  if (shi > slo) mprotect((void *)(uintptr_t)slo, (size_t)(shi - slo), PROT_READ | PROT_WRITE);
+ }
+
+ /* 2. Reconcile guest heap permissions [0, st->heap_size) */
+ if (heap) {
+  if (st->heap_size > heap_size) {
+   if (mprotect(heap + heap_size, st->heap_size - heap_size, PROT_READ | PROT_WRITE))
+    fprintf(stderr, "[totk-ss] heap mprotect grow %#zx -> %#zx failed\n", heap_size, st->heap_size);
+  } else if (heap_size > st->heap_size) {
+   mprotect(heap + st->heap_size, heap_size - st->heap_size, PROT_NONE);
+  }
+  heap_size = st->heap_size;
+ }
+
+ /* 3. Reconcile alias_pages / alias_stale & host 16 KiB page protections */
+ if (alias_space && alias_len > 0) {
+  size_t total_4k = (size_t)(alias_len / 4096ULL);
+  size_t cur_hi = 0;
+  for (size_t i = total_4k; i > 0; i--) {
+   if (alias_pages[i - 1] || alias_stale[i - 1]) { cur_hi = i; break; }
+  }
+  size_t max_4k = cur_hi > st->alias_page_count ? cur_hi : st->alias_page_count;
+  if (max_4k > total_4k) max_4k = total_4k;
+  size_t host_pages = (max_4k + 3) / 4;
+  for (size_t hp = 0; hp < host_pages; hp++) {
+   size_t p0 = hp * 4;
+   int have = 0, want = 0;
+   for (size_t sub = 0; sub < 4 && p0 + sub < max_4k; sub++) {
+    size_t idx = p0 + sub;
+    if (alias_pages[idx]) have = 1;
+    if (idx < st->alias_page_count && st->alias_pages_bits && ((st->alias_pages_bits[idx >> 6] >> (idx & 63)) & 1u)) want = 1;
+   }
+   void *pg_addr = alias_space + hp * 0x4000ULL;
+   if (want && !have) mprotect(pg_addr, 0x4000, PROT_READ | PROT_WRITE);
+   else if (!want && have) mmap(pg_addr, 0x4000, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
+  }
+  for (size_t i = 0; i < max_4k; i++) {
+   if (i < st->alias_page_count && st->alias_pages_bits) {
+    alias_pages[i] = (unsigned char)((st->alias_pages_bits[i >> 6] >> (i & 63)) & 1u);
+    alias_stale[i] = st->alias_stale_bits ? (unsigned char)((st->alias_stale_bits[i >> 6] >> (i & 63)) & 1u) : 0;
+   } else {
+    alias_pages[i] = 0;
+    alias_stale[i] = 0;
+   }
+  }
+  alias_bytes = st->alias_bytes;
+ }
+
+ /* 4. Reconcile stack_maps: decommit post-snapshot destinations, restore snapshot destinations RW & sources PROT_NONE */
+ const StackMap *smaps = (const StackMap *)st->stack_maps_copy;
+ for (unsigned i = 0; i < nstack_maps; i++) {
+  uint64_t lo = stack_maps[i].dst & ~0x3fffULL;
+  uint64_t hi = (stack_maps[i].dst + stack_maps[i].size + 0x3fffULL) & ~0x3fffULL;
+  for (uint64_t page = lo; page < hi; page += 0x4000) {
+   int used = 0;
+   for (unsigned j = 0; j < st->nstack_maps && smaps; j++) {
+    if (overlaps(page, 0x4000, smaps[j].dst, smaps[j].size)) { used = 1; break; }
+   }
+   if (!used) mprotect((void *)(uintptr_t)page, 0x4000, PROT_NONE);
+  }
+ }
+ if (st->nstack_maps <= 4096) {
+  if (st->nstack_maps && smaps) memcpy(stack_maps, smaps, st->stack_maps_bytes);
+  nstack_maps = st->nstack_maps;
+ }
+ for (unsigned i = 0; i < nstack_maps; i++) {
+  uint64_t lo = stack_maps[i].dst & ~0x3fffULL;
+  uint64_t hi = (stack_maps[i].dst + stack_maps[i].size + 0x3fffULL) & ~0x3fffULL;
+  if (hi > lo) mprotect((void *)(uintptr_t)lo, (size_t)(hi - lo), PROT_READ | PROT_WRITE);
+  uint64_t slo = (stack_maps[i].src + 0x3fffULL) & ~0x3fffULL;
+  uint64_t shi = (stack_maps[i].src + stack_maps[i].size) & ~0x3fffULL;
+  if (shi > slo) mprotect((void *)(uintptr_t)slo, (size_t)(shi - slo), PROT_NONE);
+ }
+
+ pthread_mutex_unlock(&memory_lock);
+ return 1;
+}
+
+void dm_svc_ss_free(dm_ss_svc_state_t *st) {
+ if (!st) return;
+ free(st->stack_maps_copy);
+ free(st->alias_pages_bits);
+ free(st->alias_stale_bits);
+ memset(st, 0, sizeof *st);
 }

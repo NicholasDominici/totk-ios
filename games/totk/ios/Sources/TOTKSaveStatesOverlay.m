@@ -374,6 +374,19 @@ static void totk_ss_ios_bridge_cb(int slot, int is_load, int ok, const char *msg
 
 #pragma mark - Overlay View Controller
 
+@interface TOTKSaveStatesPassThroughView : UIView
+@property (nonatomic, copy) BOOL (^shouldPassThroughPoint)(CGPoint point);
+@end
+
+@implementation TOTKSaveStatesPassThroughView
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (self.shouldPassThroughPoint && self.shouldPassThroughPoint(point)) {
+        return nil;
+    }
+    return [super hitTest:point withEvent:event];
+}
+@end
+
 @implementation TOTKSaveStatesOverlayController {
     UIView *_dismissArea;
     UIView *_fadeView;
@@ -402,6 +415,7 @@ static void totk_ss_ios_bridge_cb(int slot, int is_load, int ok, const char *msg
     NSString *_statusText;
     BOOL _statusError;
     BOOL _didAnimateIn;
+    BOOL _dismissing;
 
     BOOL _inputHeld;
     NSInteger _focusIndex;
@@ -452,14 +466,36 @@ static void totk_ss_ios_bridge_cb(int slot, int is_load, int ok, const char *msg
     return btn;
 }
 
+- (void)loadView {
+    TOTKSaveStatesPassThroughView *root = [[TOTKSaveStatesPassThroughView alloc] initWithFrame:CGRectZero];
+    root.backgroundColor = UIColor.clearColor;
+    __weak TOTKSaveStatesOverlayController *weakSelf = self;
+    root.shouldPassThroughPoint = ^BOOL(CGPoint pt) {
+        TOTKSaveStatesOverlayController *s = weakSelf;
+        if (!s) return YES;
+        if (CGRectContainsPoint(s->_dockWrap.frame, pt)) return NO;
+        if (!s->_actionPillWrap.hidden && CGRectContainsPoint(s->_actionPillWrap.frame, pt)) return NO;
+        CGRect b = s.view.bounds;
+        CGRect gameRect = [s gameViewportRectInView:s.view];
+        BOOL isSplitDSMode = (CGRectGetMaxY(gameRect) < b.size.height - 60.0);
+        if (isSplitDSMode) {
+            return pt.y >= CGRectGetMaxY(gameRect);
+        }
+        BOOL inTouchSideBand = (pt.y >= b.size.height * 0.36) &&
+                               (pt.x < b.size.width * 0.26 || pt.x > b.size.width * 0.74);
+        return inTouchSideBand;
+    };
+    self.view = root;
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = UIColor.clearColor;
 
     _dismissArea = [[UIView alloc] initWithFrame:self.view.bounds];
-    _dismissArea.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     _dismissArea.backgroundColor = [UIColor colorWithWhite:0 alpha:0.001];
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleBackgroundTap)];
+    tap.cancelsTouchesInView = NO;
     [_dismissArea addGestureRecognizer:tap];
     [self.view addSubview:_dismissArea];
 
@@ -586,7 +622,7 @@ static void totk_ss_ios_bridge_cb(int slot, int is_load, int ok, const char *msg
     [self.view addSubview:_actionPillWrap];
 
     [self reloadStrip];
-    if (self.openedByGamepad && _cards.count > 0) {
+    if (_cards.count > 0) {
         _focusIndex = 0;
         [self syncFocusUIAnimated:NO];
     }
@@ -633,19 +669,48 @@ static void totk_ss_ios_bridge_cb(int slot, int is_load, int ok, const char *msg
     }
 }
 
+- (void)presentInParentViewController:(UIViewController *)parent {
+    if (!parent || self.parentViewController) return;
+    [parent addChildViewController:self];
+    self.view.frame = parent.view.bounds;
+    self.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [parent.view addSubview:self.view];
+    [self didMoveToParentViewController:parent];
+    [self.view layoutIfNeeded];
+}
+
 - (void)handleDismiss {
+    if (_dismissing) return;
+    _dismissing = YES;
     [self stopGamepad];
-    [UIView animateWithDuration:0.16 delay:0 options:UIViewAnimationOptionCurveEaseIn animations:^{
-        self->_dockWrap.alpha = 0.0;
-        self->_dockWrap.transform = CGAffineTransformMakeTranslation(0, 22.0);
-        self->_fadeView.alpha = 0.0;
-        self->_actionPillWrap.alpha = 0.0;
-    } completion:nil];
     void (^cb)(void) = self.onDismiss;
     self.onDismiss = nil;
-    [self dismissViewControllerAnimated:YES completion:^{
+    if (self.parentViewController) {
+        [UIView animateWithDuration:0.16 delay:0 options:UIViewAnimationOptionCurveEaseIn animations:^{
+            self->_dockWrap.alpha = 0.0;
+            self->_dockWrap.transform = CGAffineTransformMakeTranslation(0, 22.0);
+            self->_fadeView.alpha = 0.0;
+            self->_actionPillWrap.alpha = 0.0;
+        } completion:^(BOOL finished) {
+            (void)finished;
+            [self willMoveToParentViewController:nil];
+            [self.view removeFromSuperview];
+            [self removeFromParentViewController];
+            if (cb) cb();
+        }];
+    } else if (self.presentingViewController) {
+        [UIView animateWithDuration:0.16 delay:0 options:UIViewAnimationOptionCurveEaseIn animations:^{
+            self->_dockWrap.alpha = 0.0;
+            self->_dockWrap.transform = CGAffineTransformMakeTranslation(0, 22.0);
+            self->_fadeView.alpha = 0.0;
+            self->_actionPillWrap.alpha = 0.0;
+        } completion:nil];
+        [self dismissViewControllerAnimated:YES completion:^{
+            if (cb) cb();
+        }];
+    } else {
         if (cb) cb();
-    }];
+    }
 }
 
 - (void)dismissOverlay {
@@ -1040,6 +1105,7 @@ static void totk_ss_ios_bridge_cb(int slot, int is_load, int ok, const char *msg
 
     UIEdgeInsets safe = self.view.safeAreaInsets;
     CGRect gameRect = [self gameViewportRectInView:self.view];
+    _dismissArea.frame = gameRect;
 
     CGFloat horizMargin = gameRect.size.width > 500.0 ? 22.0 : 12.0;
     CGFloat maxDockW = MIN(gameRect.size.width - horizMargin * 2.0, 620.0);

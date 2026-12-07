@@ -8,5 +8,6 @@
 @interface TOTKSaveStatesOverlayController : UIViewController
 @property (nonatomic) BOOL openedByGamepad;
 @property (nonatomic, copy) void (^onDismiss)(void);
+- (void)presentInParentViewController:(UIViewController *)parent;
 - (void)dismissOverlay;
 @end

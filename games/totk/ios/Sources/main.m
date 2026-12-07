@@ -129,6 +129,7 @@ static void totk_ios_audio_session_register_observers(void) {
 @property(nonatomic,strong) TOTKMetalView *gameView;
 @property(nonatomic,strong) TOTKTouchPad *touchPad;
 @property(nonatomic,strong) DmFPSOverlay *fpsOverlay;
+@property(nonatomic,weak) TOTKSaveStatesOverlayController *saveStatesOverlay;
 @property(nonatomic) BOOL partiallyOpen;        // an iPhone Duo's hinge half open (UIHingeInteraction, iOS 27.1)
 @property(nonatomic) NSInteger hingeStatus;     // UIHingeStatus; 0 (unknown) without a hinge
 @property(nonatomic,copy) NSString *regionLog;  // division regions of the last layout, for the log line
@@ -249,6 +250,7 @@ void totk_savestates_toggle(void) {
 }
 - (BOOL)openSettings {
     if(self.presentedViewController || self.touchPad.isSuspended)return NO;
+    if(self.saveStatesOverlay){[self.saveStatesOverlay dismissOverlay];return YES;}
     self.touchPad.suspended=YES;runtime_ios_settings_open(1);
     __weak TOTKGameController *weakSelf=self;
     UIViewController *settings=TOTKSettingsPresentationWithSaveStates(^{
@@ -261,24 +263,24 @@ void totk_savestates_toggle(void) {
     [self presentViewController:settings animated:YES completion:nil];return YES;
 }
 - (void)openSaveStatesWithGamepadFocus:(BOOL)gamepadFocus {
-    if (self.presentedViewController) return;
-    /* Keep the live game running beneath the floating strip so nvnQueuePresentTexture
-       executes save/load safepoints immediately, while suspending touch buttons. */
-    self.touchPad.suspended = YES;
+    if (self.presentedViewController || self.saveStatesOverlay) return;
+    /* Keep the live game and on-screen DS Mode / touch gamepad active beneath the dock;
+       dm_ss_input_hold(1) locks out game inputs while the touch gamepad & controllers drive Save States. */
     TOTKSaveStatesOverlayController *overlay = [TOTKSaveStatesOverlayController new];
     overlay.openedByGamepad = gamepadFocus;
+    self.saveStatesOverlay = overlay;
     __weak TOTKGameController *weakSelf = self;
     overlay.onDismiss = ^{
-        weakSelf.touchPad.suspended = NO;
+        weakSelf.saveStatesOverlay = nil;
     };
-    [self presentViewController:overlay animated:YES completion:nil];
+    [overlay presentInParentViewController:self];
 }
 - (void)openSaveStates {
     [self openSaveStatesWithGamepadFocus:NO];
 }
 - (void)toggleSaveStatesFromGamepad {
-    if ([self.presentedViewController isKindOfClass:TOTKSaveStatesOverlayController.class]) {
-        [(TOTKSaveStatesOverlayController *)self.presentedViewController dismissOverlay];
+    if (self.saveStatesOverlay) {
+        [self.saveStatesOverlay dismissOverlay];
     } else if (!self.presentedViewController) {
         [self openSaveStatesWithGamepadFocus:YES];
     }

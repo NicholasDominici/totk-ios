@@ -94,6 +94,7 @@ def main():
     p.add_argument('--cloud-container', default='', help='optional private CloudKit container from your Apple team')
     p.add_argument('--build-number', type=int, default=27)
     p.add_argument('--app-only',action='store_true',help='prepare a device app bundle for direct signing and installation')
+    p.add_argument('--romfs',choices=['bundle','separate'],default='bundle',help='bundle: embed RomFS inside the app; separate: omit RomFS for a slim ZIP32 IPA (SideStore/AltStore/Sideloadly)')
     p.add_argument('--display',choices=['ipad','duo','iphone'],default='ipad',help='ipad/duo: live narrow display; iphone: static wide display')
     a=p.parse_args(); tree=a.tree.resolve(); ios=tree/'ios';gen=ios/'Gen';logs=a.logs.resolve(); out=a.out.resolve()
     if a.build_number < 1: raise RuntimeError('build number must be positive')
@@ -195,8 +196,11 @@ def main():
     # the game's 3.2 GiB pool exceeds the default iOS footprint limit.
     run(['codesign','--force','--sign','-','--entitlements',gen/'TOTK.entitlements',app/'TOTK'],ios,logs/'ios-entitlements.log',env)
     res=app/'GameData';res.mkdir(exist_ok=True)
-    romfs=tree/f'extracted/{a.version}/romfs'
-    copy_tree(romfs,res/'romfs')
+    if a.romfs=='bundle':
+        romfs=tree/f'extracted/{a.version}/romfs'
+        copy_tree(romfs,res/'romfs')
+    else:
+        shutil.rmtree(res/'romfs',ignore_errors=True)
     patches=tree/f'extracted/{a.version}/romfs-patches'
     if a.version=='v0': patches=tree/f'extracted/{a.version}'/('romfs-patches-43' if narrow else 'romfs-patches-iphone239')
     for src,dst in [(patches,res/'romfs-patches'),

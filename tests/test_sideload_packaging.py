@@ -31,6 +31,39 @@ class SideloadPackagingTests(unittest.TestCase):
         self.assertIn("'embedded.mobileprovision'", script)
         self.assertIn('com.apple.developer.kernel.increased-memory-limit', script)
         self.assertIn("'--sign','-'", script)
+        self.assertIn("'--romfs'", script)
+        self.assertIn("if a.romfs=='bundle':", script)
+
+    def test_ios_runtime_supports_external_documents_romfs_for_slim_ipas(self):
+        source = (ROOT / 'games/totk/ios/Sources/main.m').read_text()
+        self.assertIn('[docs stringByAppendingPathComponent:@"romfs"]', source)
+        self.assertIn('runtime-index.bin', source)
+        self.assertIn('romfs.bin.000', source)
+        self.assertIn('NSURLIsExcludedFromBackupKey', source)
+        self.assertIn('Game Data Required', source)
+
+    def test_ios_build_separate_romfs_cli_and_companion_export(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('ios_build_sideload', ROOT / 'tools/ios_build.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        args = mod.parse_args(['game.nsp', '--keys', 'prod.keys', '--romfs', 'separate', '--split-romfs', '--out', 'dist/TOTK.ipa'])
+        self.assertEqual(args.romfs, 'separate')
+        self.assertTrue(args.split_romfs)
+        bad = mod.parse_args(['game.nsp', '--keys', 'prod.keys', '--split-romfs'])
+        with self.assertRaisesRegex(mod.upstream.BuildError, '--split-romfs requires --romfs separate'):
+            mod.validate_options(bad)
+        with tempfile.TemporaryDirectory(prefix='totk-romfs-export-') as temp:
+            root = Path(temp)
+            src = root / 'src'
+            src.mkdir()
+            (src / 'runtime-index.bin').write_bytes(b'TOTKRFS1index')
+            (src / 'romfs.bin').write_bytes(b'0123456789abcdef')
+            out = mod.export_companion_romfs(src, root / 'companion', split=False)
+            self.assertEqual((out / 'runtime-index.bin').read_bytes(), b'TOTKRFS1index')
+            self.assertEqual((out / 'romfs.bin').read_bytes(), b'0123456789abcdef')
+            out_split = mod.export_companion_romfs(src, root / 'companion-split', split=True)
+            self.assertEqual((out_split / 'romfs.bin.000').read_bytes(), b'0123456789abcdef')
 
     @unittest.skipUnless(CAN_SIGN, 'needs macOS codesign and a C compiler')
     def test_adhoc_macho_signing_preserves_memory_entitlement_without_bundle_signature(self):

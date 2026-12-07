@@ -32,7 +32,37 @@ int runtime_ios_update_geometry_insets(CAMetalLayer *layer, UIView *host, UIEdge
 double runtime_ios_picture_aspect(void);
 int runtime_ios_live_display_profile(void);
 static char *host_argv[3];
+static BOOL g_romfs_ready;
+static NSString *g_docs_dir;
+static NSString *g_res_dir;
 static void *run_host(void *unused) { (void)unused; return (void *)(intptr_t)totk_host_main(3, host_argv); }
+
+static BOOL totk_romfs_dir_valid(NSFileManager *fm, NSString *dir) {
+    if (!dir.length) return NO;
+    BOOL hasIndex = [fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"runtime-index.bin"]];
+    BOOL hasImage = [fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"romfs.bin"]] ||
+                    [fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"romfs.bin.000"]];
+    return hasIndex && hasImage;
+}
+
+static NSString *totk_locate_romfs(NSFileManager *fm, NSString *docs, NSString *res) {
+    NSArray<NSString *> *candidates = @[
+        [docs stringByAppendingPathComponent:@"romfs"],
+        [docs stringByAppendingPathComponent:@"GameData/romfs"],
+        docs,
+        [res stringByAppendingPathComponent:@"romfs"],
+    ];
+    for (NSString *dir in candidates) {
+        if (totk_romfs_dir_valid(fm, dir)) return dir;
+    }
+    return nil;
+}
+
+static void totk_exclude_from_backup(NSFileManager *fm, NSString *path) {
+    if (!path.length || ![fm fileExistsAtPath:path]) return;
+    NSURL *url = [NSURL fileURLWithPath:path];
+    [url setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+}
 /* The desktop keyboard-overlay shortcut has no counterpart on iOS. */
 void runtime_shortcut_help_toggle(void) {}
 
@@ -253,16 +283,42 @@ void totk_savestates_toggle(void) {
         [self openSaveStatesWithGamepadFocus:YES];
     }
 }
-- (void)viewDidAppear:(BOOL)animated {
-    [super viewDidAppear:animated];
-    [self updateDisplayGeometry];
-    runtime_device_motion_orientation((int)self.view.window.windowScene.interfaceOrientation);
+- (void)startHostIfReady {
+    if (!g_romfs_ready) {
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSString *found = totk_locate_romfs(fm, g_docs_dir, g_res_dir);
+        if (found) {
+            totk_exclude_from_backup(fm, [g_docs_dir stringByAppendingPathComponent:@"romfs"]);
+            setenv("TOTK_ROMFS", found.fileSystemRepresentation, 1);
+            fprintf(stderr, "[totk] located RomFS: %s\n", found.fileSystemRepresentation);
+            g_romfs_ready = YES;
+        }
+    }
+    if (!g_romfs_ready) {
+        __weak TOTKGameController *weakSelf = self;
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:@"Game Data Required"
+                             message:@"Copy the companion romfs folder (containing runtime-index.bin and romfs.bin) into On My iPhone/iPad → Tears of the Kingdom → romfs using the Files app or Finder over USB, then tap Retry."
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"Retry" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            (void)a;
+            [weakSelf startHostIfReady];
+        }]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
     static BOOL started; if (started) return; started = YES;
     [[TOTKCloudSave shared] prepareForController:self completion:^{
         pthread_attr_t attr; pthread_attr_init(&attr); pthread_attr_setstacksize(&attr, 64u << 20);
         pthread_t thread; pthread_create(&thread, &attr, run_host, NULL);
         pthread_detach(thread); pthread_attr_destroy(&attr);
     }];
+}
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [self updateDisplayGeometry];
+    runtime_device_motion_orientation((int)self.view.window.windowScene.interfaceOrientation);
+    [self startHostIfReady];
 }
 - (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
     [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
@@ -313,7 +369,10 @@ void totk_savestates_toggle(void) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,NSUserDomainMask,YES).firstObject;
     NSString *res = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"GameData"];
-    for (NSString *name in @[@"save", @"savestates", @"temp", @"shader-cache", @"game-slot"]) [fm createDirectoryAtPath:[docs stringByAppendingPathComponent:name] withIntermediateDirectories:YES attributes:nil error:nil];
+    g_docs_dir = docs;
+    g_res_dir = res;
+    for (NSString *name in @[@"save", @"savestates", @"temp", @"shader-cache", @"game-slot", @"romfs"]) [fm createDirectoryAtPath:[docs stringByAppendingPathComponent:name] withIntermediateDirectories:YES attributes:nil error:nil];
+    for (NSString *name in @[@"romfs", @"temp", @"shader-cache"]) totk_exclude_from_backup(fm, [docs stringByAppendingPathComponent:name]);
     NSString *ssDir = [docs stringByAppendingPathComponent:@"savestates/0100F2C0115B6000"];
     setenv("TOTK_SAVESTATE_DIR", ssDir.fileSystemRepresentation, 1);
     dm_ss_init(ssDir.fileSystemRepresentation, "0100F2C0115B6000", "The Legend of Zelda: Tears of the Kingdom");
@@ -351,7 +410,16 @@ void totk_savestates_toggle(void) {
         else {unsetenv("TOTK_ASPECT");}
         fprintf(stderr,"[totk] display preset %s: scene and output %s, maximum %s\n",preset.UTF8String,selected.UTF8String,maximum.UTF8String);
     }
-    setenv("TOTK_ROMFS",[res stringByAppendingPathComponent:@"romfs"].fileSystemRepresentation,1);
+    NSString *romfsDir = totk_locate_romfs(fm, docs, res);
+    if (romfsDir) {
+        setenv("TOTK_ROMFS", romfsDir.fileSystemRepresentation, 1);
+        g_romfs_ready = YES;
+        fprintf(stderr, "[totk] RomFS: %s\n", romfsDir.fileSystemRepresentation);
+    } else {
+        setenv("TOTK_ROMFS", [docs stringByAppendingPathComponent:@"romfs"].fileSystemRepresentation, 1);
+        g_romfs_ready = NO;
+        fprintf(stderr, "[totk] RomFS not found yet in Documents/romfs or bundle GameData/romfs\n");
+    }
     setenv("TOTK_OPERATION_MODE","docked",1);
     setenv("TOTK_ROMFS_PATCHES",[res stringByAppendingPathComponent:@"romfs-patches"].fileSystemRepresentation,1);
     setenv("TOTK_ROMFS_PATCHES_OUT",[res stringByAppendingPathComponent:@"romfs-patches-out"].fileSystemRepresentation,1);

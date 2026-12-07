@@ -37,25 +37,27 @@ The source derives from [MacNativeGames](https://github.com/ly05010419/MacNative
    cd totk-ios
    ```
 
-3. **Build your personal unsigned IPA.** Replace the three input paths below (for direct Xcode signing, also pass `--bundle-id com.yourname.totk`):
+3. **Build your personal unsigned IPA.**
+
+   **For SideStore, AltStore, Sideloadly, or LiveContainer (Recommended):** pass `--romfs separate` to build a **slim ZIP32 IPA (~300 MB)** plus a companion `dist/romfs/` folder. SideStore and AltStore reject >4 GiB ZIP64 IPAs (`Failed to read archive`), and Sideloadly frequently drops USB transfers on a 16 GiB IPA — `--romfs separate` avoids both completely:
 
    ```sh
    python3.14 tools/ios_build.py "/path/to/TOTK.nsp" \
      --keys "/path/to/prod.keys" --firmware "/path/to/firmware" \
-     --display ipad --out "dist/Tears of the Kingdom.ipa"
+     --display ipad --romfs separate --out "dist/Tears of the Kingdom.ipa"
    ```
 
-   Use `--display duo` (equivalent to `ipad`) for the live narrow/foldable profile, or `--display iphone` for a conventional wide iPhone. Both variants keep the same save identity; install only the matching variant. If you have already extracted the six BFTTF fonts, replace `--firmware` with `--shared-fonts "/path/to/shared-fonts"`. XCI dumps with the expected system partition can provide their own fonts. The command's `--help` lists the other options.
+   Use `--display duo` (equivalent to `ipad`) for the live narrow/foldable profile, or `--display iphone` for a conventional wide iPhone. Omit `--romfs separate` only if you want a single all-in-one `.app` for direct Xcode USB install (`--out "dist/Tears of the Kingdom.app"`). Add `--split-romfs` alongside `--romfs separate` if you prefer 2 GiB `romfs.bin.000` chunks. If you have already extracted the six BFTTF fonts, replace `--firmware` with `--shared-fonts "/path/to/shared-fonts"`. XCI dumps with the expected system partition can provide their own fonts.
 
 4. **Sign and install on your iPhone or iPad.**
 
-   - **Option A — Sideloadly, AltStore, SideStore, or LiveContainer (Recommended):**
-     `dist/Tears of the Kingdom.ipa` is unsigned (no `_CodeSignature` or `embedded.mobileprovision`), has Files app save sharing enabled, and embeds `com.apple.developer.kernel.increased-memory-limit` in the `TOTK` Mach-O executable's ad-hoc signature so sideloading tools carry it forward on re-sign.
-     - **[Sideloadly](https://sideloadly.io/)** *(recommended over USB for TOTK's ~16 GB IPA)*: connect your device by USB, drag `Tears of the Kingdom.ipa` into Sideloadly, sign in, and click **Start**.
-     - **[AltStore](https://altstore.io/) / [SideStore](https://sidestore.io/) / [LiveContainer](https://github.com/LiveContainer/LiveContainer)**: supported directly with the unsigned IPA (no JIT or jailbreak required; ensure plenty of free storage for the ~16 GB package).
+   - **Option A — SideStore, AltStore, Sideloadly, or LiveContainer (Recommended):**
+     `dist/Tears of the Kingdom.ipa` is a standard ZIP32 unsigned IPA (no `_CodeSignature` or `embedded.mobileprovision`), has Files app sharing enabled, and embeds `com.apple.developer.kernel.increased-memory-limit` in the `TOTK` Mach-O executable's ad-hoc signature so sideloading tools preserve it on re-sign:
+     1. Install `dist/Tears of the Kingdom.ipa` with **[SideStore](https://sidestore.io/)**, **[AltStore](https://altstore.io/)**, **[Sideloadly](https://sideloadly.io/)**, or **[LiveContainer](https://github.com/LiveContainer/LiveContainer)** (no JIT or jailbreak required).
+     2. Copy the companion `dist/romfs` folder (containing `runtime-index.bin` and `romfs.bin`) into **Finder → your iPhone/iPad → Files → Tears of the Kingdom** over USB (or via the iOS **Files** app under **On My iPhone/iPad → Tears of the Kingdom → romfs**). The app automatically excludes `Documents/romfs` from iCloud device backups.
      - **Free Apple ID vs. Paid Apple Developer account:** Free Apple IDs safely stay on local `Documents/save` storage (CloudKit is guarded and never crashes on boot). However, TOTK allocates a ~3.2 GiB memory pool, so a **Paid Apple Developer account** (or sideloader setup preserving **Increased Memory Limit**) is strongly recommended to prevent iOS memory termination.
-   - **Option B — Direct Xcode-managed signing & USB install (fastest on APFS):**
-     Connect and unlock the device, enable **Settings → Privacy & Security → Developer Mode**, trust the Mac, and run `xcrun devicectl list devices`. Then add `--bundle-id com.yourname.totk --team YOURTEAMID --device YOUR_DEVICE_UDID --install` to step 3 with `--out "dist/Tears of the Kingdom.app"`. For iCloud sync, configure your container as described in [the signing guide](docs/signing.md) and also pass `--cloud-container iCloud.com.yourname.totk`.
+   - **Option B — Direct Xcode-managed signing & USB install (all-in-one `.app`, fastest on APFS):**
+     Connect and unlock the device, enable **Settings → Privacy & Security → Developer Mode**, trust the Mac, and run `xcrun devicectl list devices`. Then run step 3 without `--romfs separate` and add `--bundle-id com.yourname.totk --team YOURTEAMID --device YOUR_DEVICE_UDID --install --out "dist/Tears of the Kingdom.app"`. For iCloud sync, configure your container as described in [the signing guide](docs/signing.md) and also pass `--cloud-container iCloud.com.yourname.totk`.
 
 5. **Open Tears of the Kingdom.** Allow the first shader import to finish, then play. Pair your controller in the device's Bluetooth settings. Tap the on-screen gear for **Gyro**, **Device haptics** and **Also with controller**, then tap **Done** to apply changes. Existing resolution and controller tuning are retained during updates. Keep your chosen bundle ID for future builds and back up `save/` before removing the app.
 

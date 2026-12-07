@@ -59,6 +59,10 @@ def parse_args(argv=None):
     fonts.add_argument("--shared-fonts", type=Path, help="your previously extracted BFTTF font directory")
     parser.add_argument("--work", type=Path, default=REPO / "work", help="private build cache; never commit it")
     parser.add_argument("--out", type=Path, default=REPO / "dist" / APP_FILENAME, help="personal .app or .ipa output")
+    parser.add_argument("--romfs", choices=("bundle", "separate"), default="bundle",
+                        help="bundle: embed ~16 GiB RomFS in the app/IPA; separate: build a slim ZIP32 IPA (<400 MB) for SideStore/AltStore/Sideloadly and export companion romfs/ next to it")
+    parser.add_argument("--split-romfs", action="store_true",
+                        help="with --romfs separate, split romfs.bin into 2 GiB chunks (romfs.bin.000...) for USB/devicectl transfers")
     parser.add_argument("--display", choices=("ipad", "duo", "iphone"), default="ipad",
                         help="ipad/duo: live narrow camera/HUD (landscape 1:1 to 16:9); iphone: static 239:110")
     parser.add_argument("--bundle-id", default="org.macnativegames.totk", help="your stable application identifier (default org.macnativegames.totk; AltStore/SideStore/Sideloadly replace it automatically)")
@@ -84,6 +88,8 @@ def validate_options(args):
         raise upstream.BuildError("--install requires --team and --device; unsigned apps cannot be installed")
     if args.prepare_only and (args.team or args.install):
         raise upstream.BuildError("--prepare-only cannot sign or install")
+    if args.split_romfs and args.romfs != "separate":
+        raise upstream.BuildError("--split-romfs requires --romfs separate")
     if args.build_number < 1:
         raise upstream.BuildError("--build-number must be positive")
     for name in ("game", "keys", "work", "out", "firmware", "shared_fonts"):
@@ -133,6 +139,44 @@ def ensure_translator(tree, args, logs, env):
                                 "executable_sha256": upstream.sha256(translator)}, indent=2) + "\n")
 
 
+def export_companion_romfs(romfs_src: Path, dest: Path, split: bool = False) -> Path:
+    """Export companion romfs/ beside a slim IPA without duplicating bytes on APFS."""
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    for name in ("runtime-index.bin",):
+        src = romfs_src / name
+        dst = dest / name
+        if subprocess.run(["cp", "-c", str(src), str(dst)], capture_output=True).returncode:
+            shutil.copy2(src, dst)
+    img = romfs_src / "romfs.bin"
+    if not split:
+        dst = dest / "romfs.bin"
+        if subprocess.run(["cp", "-c", str(img), str(dst)], capture_output=True).returncode:
+            shutil.copy2(img, dst)
+    else:
+        chunk_bytes = 2 * 1024**3
+        with img.open("rb") as src_f:
+            idx = 0
+            while True:
+                remaining = chunk_bytes
+                part = dest / f"romfs.bin.{idx:03d}"
+                wrote = 0
+                with part.open("wb") as out_f:
+                    while remaining > 0:
+                        buf = src_f.read(min(remaining, 8 * 1024 * 1024))
+                        if not buf:
+                            break
+                        out_f.write(buf)
+                        wrote += len(buf)
+                        remaining -= len(buf)
+                if wrote == 0:
+                    part.unlink(missing_ok=True)
+                    break
+                idx += 1
+    return dest
+
+
 def main(argv=None):
     """Keep every game-derived output in the private work folder and personal app."""
     args = parse_args(argv)
@@ -141,7 +185,7 @@ def main(argv=None):
     args.work.mkdir(parents=True, exist_ok=True)
     logs = args.work / "logs"
     cached = (args.work / "totk/extracted/v0/romfs/romfs.bin").is_file()
-    required = 25 if cached else (65 if args.out.suffix.lower() == ".ipa" else 45)
+    required = 25 if cached else (65 if (args.out.suffix.lower() == ".ipa" and args.romfs == "bundle") else 45)
     if shutil.disk_usage(args.work).free < required * 2**30:
         raise upstream.BuildError(f"allow at least {required} GiB free on the work volume")
     env = dict(os.environ, PATH=os.pathsep.join(upstream.TOOL_PATHS + [os.environ.get("PATH", "")]))
@@ -173,7 +217,7 @@ def main(argv=None):
     receipt = {
         "game_version": "1.0.0", "title_id": upstream.EXPECTED["title_id"],
         "input_format": upstream.input_kind(args.game), "display": args.display,
-        "bundle_id": args.bundle_id, "cloud_container": args.cloud_container or None,
+        "romfs_mode": args.romfs, "bundle_id": args.bundle_id, "cloud_container": args.cloud_container or None,
         "romfs_sha256": upstream.EXPECTED["romfs"]["sha256"],
         "npdm_sha256": upstream.sha256(tree / "extracted/v0/exefs/main.npdm"),
         "known_unused_metadata_variant": upstream.sha256(tree / "extracted/v0/exefs/main.npdm") == KNOWN_UNUSED_NPDM,
@@ -194,7 +238,7 @@ def main(argv=None):
     personal_app = args.out if args.out.suffix.lower() == ".app" else args.work / "personal" / APP_FILENAME
     run([tree / ".venv/bin/python", "ios/tools/build_ipa.py", "--tree", tree, "--out", personal_app,
          "--version", "v0", "--logs", logs, "--bundle-id", args.bundle_id, "--display", args.display,
-         "--build-number", str(args.build_number), "--cloud-container", args.cloud_container, "--app-only"], "build-ios.log")
+         "--romfs", args.romfs, "--build-number", str(args.build_number), "--cloud-container", args.cloud_container, "--app-only"], "build-ios.log")
     receipt["compiled"] = True
     receipt["ios_dependencies"] = json.loads((tree / "build/ios-deps/manifest.json").read_text())
     if args.team:
@@ -214,13 +258,25 @@ def main(argv=None):
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.unlink(missing_ok=True)
         upstream.run(["zip", "-qry", "-0", args.out, "Payload"], logs / "pack-ipa.log", cwd=payload.parent)
+        if args.romfs == "separate" and args.out.stat().st_size >= 4 * 1024**3:
+            raise upstream.BuildError("Slim IPA unexpectedly exceeded 4 GiB ZIP32 limit")
+    companion_romfs = None
+    if args.romfs == "separate":
+        companion_romfs = export_companion_romfs(romfs, args.out.parent / "romfs", split=args.split_romfs)
+        receipt["companion_romfs"] = str(companion_romfs)
     if args.install:
         subprocess.run(["xcrun", "devicectl", "device", "install", "app", "--device", args.device, str(personal_app), "--timeout", "1800"], check=True)
         receipt["installed"] = True
     receipt["executable_sha256"] = upstream.sha256(personal_app / "TOTK")
     receipt_path.write_text(json.dumps(receipt, indent=2) + "\n")
     if args.out.suffix.lower() == ".ipa" and not args.team:
-        upstream.say(f"Unsigned IPA ready for AltStore / SideStore / Sideloadly / LiveContainer: {args.out}; receipt: {receipt_path}")
+        if companion_romfs:
+            upstream.say(
+                f"Slim ZIP32 IPA ready for SideStore / AltStore / Sideloadly / LiveContainer: {args.out}\n"
+                f"After installing the IPA, copy {companion_romfs} into On My iPhone/iPad -> Tears of the Kingdom -> romfs (via Finder over USB or the Files app); receipt: {receipt_path}"
+            )
+        else:
+            upstream.say(f"Unsigned IPA ready: {args.out} (note: >4 GiB ZIP64 IPAs are rejected by SideStore/AltStore; rebuild with --romfs separate for SideStore/AltStore/Sideloadly); receipt: {receipt_path}")
     else:
         upstream.say(f"Personal app ready: {args.out}; receipt: {receipt_path}")
 

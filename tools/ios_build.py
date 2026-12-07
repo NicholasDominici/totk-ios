@@ -61,7 +61,7 @@ def parse_args(argv=None):
     parser.add_argument("--out", type=Path, default=REPO / "dist" / APP_FILENAME, help="personal .app or .ipa output")
     parser.add_argument("--display", choices=("ipad", "duo", "iphone"), default="ipad",
                         help="ipad/duo: live narrow camera/HUD (landscape 1:1 to 16:9); iphone: static 239:110")
-    parser.add_argument("--bundle-id", required=True, help="your stable application identifier; keep it for future updates")
+    parser.add_argument("--bundle-id", default="org.macnativegames.totk", help="your stable application identifier (default org.macnativegames.totk; AltStore/SideStore/Sideloadly replace it automatically)")
     parser.add_argument("--cloud-container", default="", help="optional CloudKit container owned by your Apple team")
     parser.add_argument("--team", help="optional Apple development team ID for signing")
     parser.add_argument("--device", help="paired device UDID, required with --team")
@@ -219,7 +219,10 @@ def main(argv=None):
         receipt["installed"] = True
     receipt["executable_sha256"] = upstream.sha256(personal_app / "TOTK")
     receipt_path.write_text(json.dumps(receipt, indent=2) + "\n")
-    upstream.say(f"Personal app ready: {args.out}; receipt: {receipt_path}")
+    if args.out.suffix.lower() == ".ipa" and not args.team:
+        upstream.say(f"Unsigned IPA ready for AltStore / SideStore / Sideloadly / LiveContainer: {args.out}; receipt: {receipt_path}")
+    else:
+        upstream.say(f"Personal app ready: {args.out}; receipt: {receipt_path}")
 
 
 if __name__ == "__main__":

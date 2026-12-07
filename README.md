@@ -1,12 +1,14 @@
 # Tears of the Kingdom for iPad and iPhone
 
+[![Source regressions](https://github.com/NicholasDominici/totk-ios/actions/workflows/tests.yml/badge.svg)](https://github.com/NicholasDominici/totk-ios/actions/workflows/tests.yml)
+
 An experimental native Apple silicon port of **The Legend of Zelda: Tears of the Kingdom**, with full-screen display profiles, DualSense feedback, gyro aiming and optional background iCloud saves.
 
 The game's ARM64 code runs directly on the device. A small host implements the Switch services it uses, and its NVN graphics are translated to Metal. No JIT or jailbreak is needed. Build your personal app on a Mac using your own game dump, keys and system fonts.
 
 ## What works
 
-- **Save States**: minimal floating bottom-strip screenshot overlay over the live game (tap a screenshot to resume, tap `+` to save, press and hold to overwrite or delete, tap the live game above to dismiss). Full gamepad navigation: press `ZL + ZR + Minus` on any controller to toggle the strip (gameplay input is locked while open), D-pad / Left Stick to focus cards, `A` to resume or save, hold `A` (or press `X`/`Y`) for Overwrite/Delete, `B` to dismiss. Captures and restores ARM64 guest threads, LZ4-compressed resident guest memory in-place (preserving zero-copy Metal pools), guest clock, Metal render-target/GPU-writable VRAM textures, and APFS `clonefile` save snapshots; accessible via in-game Settings (`Save States`) on iOS/iPadOS/Duo, the `States` menu (`⌘⇧L`) on macOS, or `ZL + ZR + Minus` on any controller.
+- **Save States**: frosted-glass bottom dock over the live game (anchored to the top display in iPhone Duo DS Mode; tap a slot to load, tap `+` to save, hold or press `Y` to overwrite/delete, tap the live game above to dismiss), with `Slot N` pills, gliding cyan-white focus ring, full gamepad navigation (`ZL + ZR + Minus` toggles the dock while locking gameplay input, D-pad / Left Stick focuses cards, `A` loads or saves, `X` quick-saves, `Y` or hold `A` opens Overwrite/Delete, `B` dismisses), a Siri-style liquid-refraction GPU load ripple, and cold-boot + in-session restore capturing ARM64 guest threads, LZ4-compressed resident guest memory, guest clock, Metal render-target/GPU-writable VRAM textures, and APFS `clonefile` save snapshots; accessible via in-game Settings (`Save States`) on iOS/iPadOS/Duo, the `States` menu (`⌘⇧L`) on macOS, or `ZL + ZR + Minus` on any controller.
 - iPad: full-screen 4:3, starting at **1920 × 1440**.
 - iPhone: a **1920 × 1080** canvas fitted to the 239:110 display profile.
 - The iPad/Duo build follows landscape scene changes from 1:1 through 16:9 with paired camera, viewport and proportionate HUD updates. Unsupported layouts or scene shapes use a verified 4:3 fit. The wide-phone build keeps its separate 239:110 preparation. See [live geometry and evidence limits](docs/live-display.md).
@@ -62,11 +64,11 @@ Built on [ly05010419/MacNativeGames](https://github.com/ly05010419/MacNativeGame
 
 Nintendo owns the game and its assets. This independent fan project is not affiliated with Nintendo. Every personal output app contains your game data and must remain private.
 
-Related: [Super Mario Odyssey for iPad and iPhone](https://github.com/NicholasDominici/super-mario-odyssey-ios).
+Related ports: [Super Mario Odyssey](https://github.com/NicholasDominici/super-mario-odyssey-ios) · [Super Smash Bros. Ultimate](https://github.com/NicholasDominici/super-smash-bros-ultimate-ios) · [Ocarina of Time](https://github.com/NicholasDominici/oot-ios) · [nxnative](https://github.com/NicholasDominici/nxnative)
 
 ## Installing
 
-1. **Install the tools on your Mac.** Install full Xcode, open it once, add your Apple account under **Xcode → Settings → Accounts**, and install the Metal toolchain under Xcode's Components settings. Install Homebrew if needed, then run:
+1. **Install the tools on your Mac.** Install full Xcode, open it once, and install the Metal toolchain under Xcode's Components settings. Install Homebrew if needed, then run:
 
    ```sh
    brew install python@3.14 opus libvpx xcodegen cmake ninja
@@ -81,16 +83,24 @@ Related: [Super Mario Odyssey for iPad and iPhone](https://github.com/NicholasDo
    cd totk-ios
    ```
 
-3. **Build your personal iPad IPA.** Replace the three input paths and `com.yourname.totk` with your own values:
+3. **Build your personal unsigned IPA.** Replace the three input paths below (for direct Xcode signing, also pass `--bundle-id com.yourname.totk`):
 
    ```sh
    python3.14 tools/ios_build.py "/path/to/TOTK.nsp" \
      --keys "/path/to/prod.keys" --firmware "/path/to/firmware" \
-     --bundle-id com.yourname.totk --display ipad --out "dist/Tears of the Kingdom.ipa"
+     --display ipad --out "dist/Tears of the Kingdom.ipa"
    ```
 
    Use `--display duo` (equivalent to `ipad`) for the live narrow/foldable profile, or `--display iphone` for a conventional wide iPhone. Both variants keep the same save identity; install only the matching variant. If you have already extracted the six BFTTF fonts, replace `--firmware` with `--shared-fonts "/path/to/shared-fonts"`. XCI dumps with the expected system partition can provide their own fonts. The command's `--help` lists the other options.
 
-4. **Sign and install.** Sign `dist/Tears of the Kingdom.ipa` with your Apple account using a tool that preserves its increased-memory entitlement, such as [Sideloadly](https://sideloadly.io/). For direct Xcode-managed signing, connect and unlock the device, enable Developer Mode and trust the Mac, then add `--team YOURTEAMID --device YOUR_DEVICE_UDID --install` to step 3 and use `--out "dist/Tears of the Kingdom.app"`. `xcrun devicectl list devices` lists paired devices. The helper checks the profile before signing; it stops if a required capability is unavailable. For iCloud, first configure your container as described in [the signing guide](docs/signing.md), then also add `--cloud-container iCloud.com.yourname.totk` and use the direct signing route.
+4. **Sign and install on your iPhone or iPad.**
+
+   - **Option A — Sideloadly, AltStore, SideStore, or LiveContainer (Recommended):**
+     `dist/Tears of the Kingdom.ipa` is unsigned (no `_CodeSignature` or `embedded.mobileprovision`), has Files app save sharing enabled, and embeds `com.apple.developer.kernel.increased-memory-limit` in the `TOTK` Mach-O executable's ad-hoc signature so sideloading tools carry it forward on re-sign.
+     - **[Sideloadly](https://sideloadly.io/)** *(recommended over USB for TOTK's ~16 GB IPA)*: connect your device by USB, drag `Tears of the Kingdom.ipa` into Sideloadly, sign in, and click **Start**.
+     - **[AltStore](https://altstore.io/) / [SideStore](https://sidestore.io/) / [LiveContainer](https://github.com/LiveContainer/LiveContainer)**: supported directly with the unsigned IPA (no JIT or jailbreak required; ensure plenty of free storage for the ~16 GB package).
+     - **Free Apple ID vs. Paid Apple Developer account:** Free Apple IDs safely stay on local `Documents/save` storage (CloudKit is guarded and never crashes on boot). However, TOTK allocates a ~3.2 GiB memory pool, so a **Paid Apple Developer account** (or sideloader setup preserving **Increased Memory Limit**) is strongly recommended to prevent iOS memory termination.
+   - **Option B — Direct Xcode-managed signing & USB install (fastest on APFS):**
+     Connect and unlock the device, enable **Settings → Privacy & Security → Developer Mode**, trust the Mac, and run `xcrun devicectl list devices`. Then add `--bundle-id com.yourname.totk --team YOURTEAMID --device YOUR_DEVICE_UDID --install` to step 3 with `--out "dist/Tears of the Kingdom.app"`. For iCloud sync, configure your container as described in [the signing guide](docs/signing.md) and also pass `--cloud-container iCloud.com.yourname.totk`.
 
 5. **Open Tears of the Kingdom.** Allow the first shader import to finish, then play. Pair your controller in the device's Bluetooth settings. Tap the on-screen gear for **Gyro**, **Device haptics** and **Also with controller**, then tap **Done** to apply changes. Existing resolution and controller tuning are retained during updates. Keep your chosen bundle ID for future builds and back up `save/` before removing the app.

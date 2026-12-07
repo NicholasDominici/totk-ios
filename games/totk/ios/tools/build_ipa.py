@@ -188,6 +188,9 @@ def main():
         ios,logs/'xcodebuild-ios.log',env)
     app=derived/'Build/Products/Release-iphoneos/TOTK.app'
     if not app.is_dir(): raise RuntimeError(f'Xcode did not produce {app}')
+    # Remove any stale signing files from reused DerivedData before ad-hoc signing only the Mach-O binary.
+    shutil.rmtree(app/'_CodeSignature',ignore_errors=True)
+    (app/'embedded.mobileprovision').unlink(missing_ok=True)
     # Carry the increased-memory-limit entitlement in the executable's ad-hoc signature so re-signing tools keep it;
     # the game's 3.2 GiB pool exceeds the default iOS footprint limit.
     run(['codesign','--force','--sign','-','--entitlements',gen/'TOTK.entitlements',app/'TOTK'],ios,logs/'ios-entitlements.log',env)

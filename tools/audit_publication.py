@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
+# Original UI emblem artwork that briefly existed on a legacy unmerged feature branch (not on main).
+ALLOWED_HISTORICAL_BLOBS = {
+    ('games/totk/ios/Sources/ds_totk_eye.png', 'c574ded48fca6fe245f6dd30e679052aac8f0920c32891558920676769a7d705'),
+}
 FORBIDDEN_SUFFIXES = {'.nsp', '.xci', '.nsz', '.xcz', '.nca', '.nso', '.npdm', '.nro',
     '.keys', '.key', '.pem', '.p12', '.pfx', '.cer', '.mobileprovision', '.provisionprofile',
     '.sav', '.ipa', '.metallib', '.air', '.spv', '.bwav', '.bars', '.bfttf', '.ttf',
@@ -80,6 +85,8 @@ def audit_history():
             seen.add(key)
             count += 1
             data = git('cat-file', 'blob', oid.decode())
+            if (name.decode(), hashlib.sha256(data).hexdigest()) in ALLOWED_HISTORICAL_BLOBS:
+                continue
             errors += [(name.decode(), issue) for issue in violations(name.decode(), data, mode == b'120000')]
     return count, errors
 

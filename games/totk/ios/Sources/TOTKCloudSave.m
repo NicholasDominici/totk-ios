@@ -52,9 +52,16 @@ static NSString *configuredCloudContainer(void) {
         _state=[[NSDictionary dictionaryWithContentsOfFile:[_directory stringByAppendingPathComponent:@"state.plist"]] mutableCopy] ?: [NSMutableDictionary new];
         NSString *identifier=configuredCloudContainer();
         if(identifier) {
-            _container=[CKContainer containerWithIdentifier:identifier];
-            _database=_container.privateCloudDatabase;
-            _detail=@"Game progress is saved locally while iCloud is unavailable.";
+            @try {
+                _container=[CKContainer containerWithIdentifier:identifier];
+                _database=_container.privateCloudDatabase;
+                _detail=@"Game progress is saved locally while iCloud is unavailable.";
+            } @catch (NSException *ex) {
+                _container=nil;
+                _database=nil;
+                _detail=@"iCloud save sync is unavailable in this build. Game progress is saved locally.";
+                fprintf(stderr,"[totk-cloud] disabled (no iCloud entitlement): %s\n",ex.reason.UTF8String ?: "unavailable");
+            }
         } else {
             _detail=@"iCloud save sync is not configured. Game progress is saved locally.";
         }
@@ -85,6 +92,10 @@ static NSString *configuredCloudContainer(void) {
 }
 - (CKRecordID *)recordID { return [[CKRecordID alloc] initWithRecordName:@"totk-save-format-1"]; }
 - (BOOL)checkAccount:(NSError **)error {
+    if (!self.container || !self.database) {
+        if (error) *error = cloudError(@"iCloud save sync is unavailable in this build; local progress is safe.");
+        return NO;
+    }
     // Retain a server-confirmed base in memory until it can be persisted. This
     // prevents our own prior upload looking like remote divergence on retry.
     if(self.pendingState) {

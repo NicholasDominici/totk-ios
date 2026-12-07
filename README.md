@@ -20,6 +20,45 @@ The game's ARM64 code runs directly on the device. A small host implements the S
 
 The source derives from [MacNativeGames](https://github.com/ly05010419/MacNativeGames), pinned at `15b1afd6255ec777ebceee0c62d33ab90861b07e`. The customized base-1.0.0 iPad build was played with a DualSense and accepted by its tester. The iPhone display and two-way save handoff were also tested in earlier local builds. That is scoped device evidence, not whole-game or sustained frame-rate certification. See [validation](docs/validation.md) and [the accepted build-23 release scope](docs/release-readiness23.md).
 
+## Installing
+
+1. **Install the tools on your Mac.** Install full Xcode, open it once, and install the Metal toolchain under Xcode's Components settings. Install Homebrew if needed, then run:
+
+   ```sh
+   brew install python@3.14 opus libvpx xcodegen cmake ninja
+   ```
+
+   Install the **.NET 10 SDK for macOS Arm64** from [Microsoft](https://dotnet.microsoft.com/en-us/download/dotnet/10.0). It is needed to build the shader translator, not to play.
+
+2. **Get the source and prepare your files.** Put your base-1.0.0 NSP/XCI, `prod.keys` and unpacked firmware in a private folder. Then run:
+
+   ```sh
+   git clone https://github.com/NicholasDominici/totk-ios.git
+   cd totk-ios
+   ```
+
+3. **Build your personal unsigned IPA.** Replace the three input paths below (for direct Xcode signing, also pass `--bundle-id com.yourname.totk`):
+
+   ```sh
+   python3.14 tools/ios_build.py "/path/to/TOTK.nsp" \
+     --keys "/path/to/prod.keys" --firmware "/path/to/firmware" \
+     --display ipad --out "dist/Tears of the Kingdom.ipa"
+   ```
+
+   Use `--display duo` (equivalent to `ipad`) for the live narrow/foldable profile, or `--display iphone` for a conventional wide iPhone. Both variants keep the same save identity; install only the matching variant. If you have already extracted the six BFTTF fonts, replace `--firmware` with `--shared-fonts "/path/to/shared-fonts"`. XCI dumps with the expected system partition can provide their own fonts. The command's `--help` lists the other options.
+
+4. **Sign and install on your iPhone or iPad.**
+
+   - **Option A — Sideloadly, AltStore, SideStore, or LiveContainer (Recommended):**
+     `dist/Tears of the Kingdom.ipa` is unsigned (no `_CodeSignature` or `embedded.mobileprovision`), has Files app save sharing enabled, and embeds `com.apple.developer.kernel.increased-memory-limit` in the `TOTK` Mach-O executable's ad-hoc signature so sideloading tools carry it forward on re-sign.
+     - **[Sideloadly](https://sideloadly.io/)** *(recommended over USB for TOTK's ~16 GB IPA)*: connect your device by USB, drag `Tears of the Kingdom.ipa` into Sideloadly, sign in, and click **Start**.
+     - **[AltStore](https://altstore.io/) / [SideStore](https://sidestore.io/) / [LiveContainer](https://github.com/LiveContainer/LiveContainer)**: supported directly with the unsigned IPA (no JIT or jailbreak required; ensure plenty of free storage for the ~16 GB package).
+     - **Free Apple ID vs. Paid Apple Developer account:** Free Apple IDs safely stay on local `Documents/save` storage (CloudKit is guarded and never crashes on boot). However, TOTK allocates a ~3.2 GiB memory pool, so a **Paid Apple Developer account** (or sideloader setup preserving **Increased Memory Limit**) is strongly recommended to prevent iOS memory termination.
+   - **Option B — Direct Xcode-managed signing & USB install (fastest on APFS):**
+     Connect and unlock the device, enable **Settings → Privacy & Security → Developer Mode**, trust the Mac, and run `xcrun devicectl list devices`. Then add `--bundle-id com.yourname.totk --team YOURTEAMID --device YOUR_DEVICE_UDID --install` to step 3 with `--out "dist/Tears of the Kingdom.app"`. For iCloud sync, configure your container as described in [the signing guide](docs/signing.md) and also pass `--cloud-container iCloud.com.yourname.totk`.
+
+5. **Open Tears of the Kingdom.** Allow the first shader import to finish, then play. Pair your controller in the device's Bluetooth settings. Tap the on-screen gear for **Gyro**, **Device haptics** and **Also with controller**, then tap **Done** to apply changes. Existing resolution and controller tuning are retained during updates. Keep your chosen bundle ID for future builds and back up `save/` before removing the app.
+
 ## What you need
 
 - An Apple silicon Mac on macOS 26 or newer, full Xcode 26 or newer with its Metal toolchain, and Homebrew.
@@ -65,42 +104,3 @@ Built on [ly05010419/MacNativeGames](https://github.com/ly05010419/MacNativeGame
 Nintendo owns the game and its assets. This independent fan project is not affiliated with Nintendo. Every personal output app contains your game data and must remain private.
 
 Related ports: [Super Mario Odyssey](https://github.com/NicholasDominici/super-mario-odyssey-ios) · [Super Smash Bros. Ultimate](https://github.com/NicholasDominici/super-smash-bros-ultimate-ios) · [Ocarina of Time](https://github.com/NicholasDominici/oot-ios) · [nxnative](https://github.com/NicholasDominici/nxnative)
-
-## Installing
-
-1. **Install the tools on your Mac.** Install full Xcode, open it once, and install the Metal toolchain under Xcode's Components settings. Install Homebrew if needed, then run:
-
-   ```sh
-   brew install python@3.14 opus libvpx xcodegen cmake ninja
-   ```
-
-   Install the **.NET 10 SDK for macOS Arm64** from [Microsoft](https://dotnet.microsoft.com/en-us/download/dotnet/10.0). It is needed to build the shader translator, not to play.
-
-2. **Get the source and prepare your files.** Put your base-1.0.0 NSP/XCI, `prod.keys` and unpacked firmware in a private folder. Then run:
-
-   ```sh
-   git clone https://github.com/NicholasDominici/totk-ios.git
-   cd totk-ios
-   ```
-
-3. **Build your personal unsigned IPA.** Replace the three input paths below (for direct Xcode signing, also pass `--bundle-id com.yourname.totk`):
-
-   ```sh
-   python3.14 tools/ios_build.py "/path/to/TOTK.nsp" \
-     --keys "/path/to/prod.keys" --firmware "/path/to/firmware" \
-     --display ipad --out "dist/Tears of the Kingdom.ipa"
-   ```
-
-   Use `--display duo` (equivalent to `ipad`) for the live narrow/foldable profile, or `--display iphone` for a conventional wide iPhone. Both variants keep the same save identity; install only the matching variant. If you have already extracted the six BFTTF fonts, replace `--firmware` with `--shared-fonts "/path/to/shared-fonts"`. XCI dumps with the expected system partition can provide their own fonts. The command's `--help` lists the other options.
-
-4. **Sign and install on your iPhone or iPad.**
-
-   - **Option A — Sideloadly, AltStore, SideStore, or LiveContainer (Recommended):**
-     `dist/Tears of the Kingdom.ipa` is unsigned (no `_CodeSignature` or `embedded.mobileprovision`), has Files app save sharing enabled, and embeds `com.apple.developer.kernel.increased-memory-limit` in the `TOTK` Mach-O executable's ad-hoc signature so sideloading tools carry it forward on re-sign.
-     - **[Sideloadly](https://sideloadly.io/)** *(recommended over USB for TOTK's ~16 GB IPA)*: connect your device by USB, drag `Tears of the Kingdom.ipa` into Sideloadly, sign in, and click **Start**.
-     - **[AltStore](https://altstore.io/) / [SideStore](https://sidestore.io/) / [LiveContainer](https://github.com/LiveContainer/LiveContainer)**: supported directly with the unsigned IPA (no JIT or jailbreak required; ensure plenty of free storage for the ~16 GB package).
-     - **Free Apple ID vs. Paid Apple Developer account:** Free Apple IDs safely stay on local `Documents/save` storage (CloudKit is guarded and never crashes on boot). However, TOTK allocates a ~3.2 GiB memory pool, so a **Paid Apple Developer account** (or sideloader setup preserving **Increased Memory Limit**) is strongly recommended to prevent iOS memory termination.
-   - **Option B — Direct Xcode-managed signing & USB install (fastest on APFS):**
-     Connect and unlock the device, enable **Settings → Privacy & Security → Developer Mode**, trust the Mac, and run `xcrun devicectl list devices`. Then add `--bundle-id com.yourname.totk --team YOURTEAMID --device YOUR_DEVICE_UDID --install` to step 3 with `--out "dist/Tears of the Kingdom.app"`. For iCloud sync, configure your container as described in [the signing guide](docs/signing.md) and also pass `--cloud-container iCloud.com.yourname.totk`.
-
-5. **Open Tears of the Kingdom.** Allow the first shader import to finish, then play. Pair your controller in the device's Bluetooth settings. Tap the on-screen gear for **Gyro**, **Device haptics** and **Also with controller**, then tap **Done** to apply changes. Existing resolution and controller tuning are retained during updates. Keep your chosen bundle ID for future builds and back up `save/` before removing the app.

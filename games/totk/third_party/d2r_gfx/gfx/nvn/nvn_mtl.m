@@ -11347,6 +11347,12 @@ static MTLViewport present_viewport(double dw,double dh,double cw,double ch,Totk
     if(fabs((dw/dh)/source_interval.aspect-1)<0.01)vp=(MTLViewport){0,0,dw,dh,0,1};
 #if TARGET_OS_OSX
     if(!source_interval.paired && present_stretch())vp=(MTLViewport){0,0,dw,dh,0,1};
+#elif TARGET_OS_IPHONE
+    // On iOS, the Metal view is already fitted to the display's active picture area
+    // (full screen in landscape, top half in DS Mode). Fill that drawable consistently
+    // across boot, loading screens, menus, and gameplay so fallback frames never flash
+    // black sidebars when transitioning between loading screens and live gameplay.
+    if(dw>=dh)vp=(MTLViewport){0,0,dw,dh,0,1};
 #endif
     return vp;
 }
